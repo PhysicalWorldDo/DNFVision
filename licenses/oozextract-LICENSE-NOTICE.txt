@@ -1,0 +1,1 @@
+Upstream declares MIT in Cargo.toml. No separate license file was supplied in the published crate. See UPSTREAM.txt for source provenance and modifications.

@@ -1,0 +1,10 @@
+oozextract 0.5.5, MIT. Upstream commit b5b43a275a3f34c48b8ea92b3ac7588bb793fa94.
+https://github.com/lvlvllvlvllvlvl/oozextract
+Copied from this repository's validated WebAssembly decoder source.
+Local changes: bounds hardening in decoder/mod.rs, decoder/tans.rs and decoder/pointer.rs; uncompressed blocks at nonzero output offsets in ooz/mod.rs. Cargo crate type restricted to rlib for cross compiling a static dependency.
+Player integration: test-log moved to dev-dependencies; decoder source unchanged.
+
+DNFVision integration: retained the library source and existing local fixes;
+manifest limited to synchronous library dependencies, optional CLI/async/test
+dependencies omitted. Renamed one cfg-only ErrorBuilder binding to avoid an
+unused-variable warning when verbose_errors is disabled; decoding is unchanged.

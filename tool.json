@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "dnf_vision",
+  "name": "DNFVision",
+  "category": "图像工具",
+  "description": "以图片或截图检索 DNF 素材，定位 NPK、IMG 与帧号。",
+  "entry": "DNFVision.exe",
+  "version": "0.1.0",
+  "channel": "stable",
+  "needAdmin": false,
+  "projectUrl": "https://github.com/PhysicalWorldDo/DNFVision"
+}

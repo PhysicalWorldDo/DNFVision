@@ -1,0 +1,11 @@
+node_modules/
+dist/
+target/
+release/
+.work/
+models/
+data/
+*.log
+*.tsbuildinfo
+src-tauri/gen/
+.taste-skill/

@@ -1,0 +1,7 @@
+#pragma once
+#include <cstddef>
+#include <cstdint>
+typedef int DnfError;
+enum { DNF_OK=0, DNF_ERR_INVALID_MAGIC=1, DNF_ERR_IO=2, DNF_ERR_OOM=3,
+       DNF_ERR_UNSUPPORTED_VERSION=4, DNF_ERR_INVALID_FORMAT=5,
+       DNF_ERR_DECOMPRESS=6, DNF_ERR_INVALID_INDEX=7, DNF_ERR_LIMIT_EXCEEDED=8 };

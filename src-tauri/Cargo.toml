@@ -1,0 +1,45 @@
+[package]
+name = "dnf-vision-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+default-run = "dnf-vision"
+
+[lib]
+name = "dnf_vision_app"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "dnf-vision"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[[bin]]
+name = "vision-dev-server"
+path = "src/bin/dev_server.rs"
+required-features = ["dev-server"]
+
+[features]
+default = []
+dev-server = []
+desktop = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [], optional = true }
+
+[dependencies]
+vision-core = { path = "../crates/vision-core" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+rusqlite = { version = "0.37", features = ["bundled"] }
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+tauri = { version = "2", features = [], optional = true }
+tauri-plugin-dialog = { version = "2", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
