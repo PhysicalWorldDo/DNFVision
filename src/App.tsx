@@ -26,6 +26,25 @@ function Wordmark() {
   return <div className="wordmark"><svg viewBox="0 0 28 28" aria-hidden="true"><path d="M3 5h5l6 16L20 5h5L16 25h-4z" fill="currentColor"/><path d="M10 3h8v5h-8z" fill="currentColor"/></svg><span>DNF<span className="wordmark-light">Vision</span></span></div>;
 }
 
+export function MissingNpkNotice({ missingNpks = [], mismatchedNpks = [] }: { missingNpks?: string[]; mismatchedNpks?: string[] }) {
+  const [missingExpanded, setMissingExpanded] = useState(false);
+  const [mismatchedExpanded, setMismatchedExpanded] = useState(false);
+  if (!missingNpks.length && !mismatchedNpks.length) return null;
+  return <>{missingNpks.length > 0 && <div className="missing-npk-note">
+    <p className="engine-note" role="status">缺少 {number.format(missingNpks.length)} 个 NPK。已有索引保留，检索将跳过缺失文件。</p>
+    <details open={missingExpanded} onToggle={event => setMissingExpanded(event.currentTarget.open)}>
+      <summary>查看缺失的 NPK</summary>
+      {missingExpanded && <ul>{missingNpks.map(path => <li key={path}>{path}</li>)}</ul>}
+    </details>
+  </div>}{mismatchedNpks.length > 0 && <div className="missing-npk-note">
+    <p className="engine-note" role="status">版本不匹配 {number.format(mismatchedNpks.length)} 个 NPK。按 IMG 核验素材，复用兼容 IMG 的现有索引，仅跳过变化或无法读取的 IMG。</p>
+    <details open={mismatchedExpanded} onToggle={event => setMismatchedExpanded(event.currentTarget.open)}>
+      <summary>查看版本不匹配的 NPK</summary>
+      {mismatchedExpanded && <ul>{mismatchedNpks.map(path => <li key={path}>{path}</li>)}</ul>}
+    </details>
+  </div>}</>;
+}
+
 function App() {
   const [page, setPage] = useState<Page>('search');
   const [navigationOpen, setNavigationOpen] = useState(false);
@@ -40,6 +59,8 @@ function App() {
   const [trainingError, setTrainingError] = useState('');
   const [trainingStarting, setTrainingStarting] = useState(false);
   const [importError, setImportError] = useState('');
+  const [removingSource, setRemovingSource] = useState('');
+  const [removeError, setRemoveError] = useState('');
   const [modelError, setModelError] = useState('');
   const [modelLoading, setModelLoading] = useState(false);
   const [importStarting, setImportStarting] = useState(false);
@@ -63,7 +84,9 @@ function App() {
   const polling = useRef(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const modelReady = snapshot?.model.ready ?? false;
-  const importing = Boolean(job?.running || importStarting || trainingStarting);
+  const indexAvailable = snapshot?.indexAvailable ?? false;
+  const importing = Boolean(job?.running || importStarting || trainingStarting || removingSource);
+  const sourceBusy = importing || modelLoading || searching || uploading;
 
   const invalidateSearch = useCallback(() => {
     latestSearch.current.invalidate();
@@ -200,12 +223,25 @@ function App() {
 
   const startImport = async (event?: FormEvent) => {
     event?.preventDefault();
-    if (!libraryPath.trim() || importing) return;
+    if (!snapshot || !libraryPath.trim() || sourceBusy) return;
     invalidateSearch();
     setImportError('');
     setImportStarting(true);
     setCancelPending(false);
-    try { setJob(await api.importFolder(libraryPath.trim())); }
+    try {
+      if (indexAvailable) {
+        const status = await api.bindSource(libraryPath.trim());
+        invalidateSearch();
+        setSnapshot(status);
+        setAssets([]);
+        setTrainingPath(current => current || status.libraryRoots.at(-1) || '');
+        const [library, currentJob] = await Promise.all([api.assets(200), api.job()]);
+        setAssets(library);
+        setJob(currentJob);
+      } else {
+        setJob(await api.importFolder(libraryPath.trim()));
+      }
+    }
     catch (error) { setImportError(message(error)); }
     finally { setImportStarting(false); }
   };
@@ -216,6 +252,27 @@ function App() {
     catch (error) {
       job?.kind === 'training' ? setTrainingError(message(error)) : setImportError(message(error));
       setCancelPending(false);
+    }
+  };
+
+  const removeSource = async (root: string) => {
+    if (importing || modelLoading || searching || uploading) return;
+    setRemovingSource(root);
+    setRemoveError('');
+    try {
+      const status = await api.removeSource(root);
+      invalidateSearch();
+      setSnapshot(status);
+      setAssets([]);
+      setLibraryPath(current => current === root ? '' : current);
+      setTrainingPath(current => current === root ? '' : current);
+      const [library, currentJob] = await Promise.all([api.assets(200), api.job()]);
+      setAssets(library);
+      setJob(currentJob);
+    } catch (error) {
+      setRemoveError(message(error));
+    } finally {
+      setRemovingSource('');
     }
   };
 
@@ -302,12 +359,12 @@ function App() {
       </nav>
       <div className="sidebar-section"><div className="sidebar-section-title"><span>素材来源</span><button className="icon-button small" aria-label="添加素材来源" onClick={() => navigate('library')}><Plus size={15}/></button></div>
         {snapshot?.libraryRoots.length ? <ul className="root-list">{snapshot.libraryRoots.map(root => <li key={root} title={root}><FolderOpen size={14}/><span>{fileName(root)}</span></li>)}</ul> : <p className="sidebar-note">尚未添加素材文件夹</p>}
-        <button className="add-source" onClick={() => navigate('library')}><FolderPlus size={15}/>添加素材文件夹</button>
+        <button className="add-source" onClick={() => navigate('library')}><FolderPlus size={15}/>{indexAvailable ? '绑定素材目录' : '添加素材文件夹'}</button>
       </div>
       {job?.running && <div className="sidebar-progress">{job.kind === 'training' ? <button className="training-sidebar" onClick={() => navigate('training')}><LoaderCircle size={13} className="spin"/><span>{trainingPhase(job.phase)}<small>{number.format(job.progress.processed)} / {number.format(job.progress.total)}</small></span></button> : importProgress(true)}</div>}
       <div className="sidebar-bottom">
         <button className={`engine-summary ${modelReady ? 'is-ready' : ''}`} onClick={() => navigate('models')}><span className={`status-dot ${modelReady ? 'ready' : ''}`}/><span><strong>{modelReady ? '图像引擎已就绪' : '图像引擎未加载'}</strong><small>{snapshot?.model.name || 'SigLIP 2 · 本地推理'}</small></span><ChevronRight size={14}/></button>
-        <div className="local-note"><span>v0.1.0</span></div>
+        <div className="local-note"><span>v1.0.0</span></div>
       </div>
     </aside>
 
@@ -333,26 +390,27 @@ function App() {
         </section>
 
         <section className="results-section" aria-label="检索结果">
-          <div className="results-heading"><div className="result-title"><h2>{response ? '检索结果' : '素材浏览'}</h2><span className="count-label">{response ? `${number.format(response.hits.length)} 个候选` : `${number.format(snapshot?.assetCount || 0)} ${snapshot?.assetUnit || '帧'} 素材`}</span></div><span className="result-meta">{response ? `${response.engine} · ${number.format(Math.round(response.elapsedMs))} ms` : assets.length ? '最近导入' : '本地素材库'}</span></div>
+          <div className="results-heading"><div className="result-title"><h2>{response ? '检索结果' : '素材浏览'}</h2><span className="count-label">{response ? `${number.format(response.hits.length)} 个候选` : `${number.format(snapshot?.assetCount || 0)} ${snapshot?.assetUnit || '帧'} 素材`}</span></div><span className="result-meta">{response ? `${response.engine} · ${number.format(Math.round(response.elapsedMs))} ms` : assets.length ? indexAvailable ? '已绑定素材' : '最近导入' : '本地素材库'}</span></div>
           {response?.message && <p className="engine-note">{response.message}</p>}
-          {!response && snapshot && !modelReady && snapshot.assetCount > 0 && <p className="engine-note">当前可使用颜色与轮廓检索。加载图像模型并重新导入后可使用语义特征。</p>}
+          {!response && snapshot && !modelReady && snapshot.assetCount > 0 && <p className="engine-note">{indexAvailable ? '已有识别索引已保留，请加载与索引匹配的图像模型后检索，无需重新导入。' : '当前可使用颜色与轮廓检索。加载图像模型并重新导入后可使用语义特征。'}</p>}
           {initializing && !assets.length ? <div className="empty-state"><LoaderCircle size={21} className="spin"/><h3>正在连接本地素材库</h3><p>读取素材与识别引擎状态…</p></div> : resultAssets.length ? <div className="asset-grid" aria-busy={searching}>{resultAssets.map((asset, index) => {
             const hit = response?.hits[index];
             return <button className={`asset-card ${selected?.id === asset.id ? 'is-selected' : ''}`} key={asset.id} onClick={() => select(asset, hit || null)} aria-label={`查看素材 ${fileName(asset.innerPath || asset.path)}${asset.frameIndex == null ? '' : ` 第 ${asset.frameIndex} 帧`}`}><div className="asset-image checkerboard">{asset.thumbnail ? <img src={asset.thumbnail} alt="" loading="lazy"/> : <FileImage size={28}/>}<span className="asset-type">{asset.innerPath ? 'NPK' : '图片'}</span></div><div className="asset-caption"><span title={asset.innerPath || asset.path}>{fileName(asset.innerPath || asset.path)}</span><div><span>{asset.frameIndex == null ? `${asset.width} × ${asset.height}` : `帧 ${asset.frameIndex}`}</span>{hit && <span className="score num" title="相似度分数，不代表识别置信度">{hit.score.toFixed(3)}</span>}</div></div></button>;
-          })}</div> : response ? <div className="empty-state"><Search size={24} strokeWidth={1.3}/><h3>没有找到可用的候选</h3><p>确认素材已导入，或裁剪目标图片后重试。</p><button className="secondary-button" onClick={() => navigate('library')}>检查素材库 <ArrowRight size={14}/></button></div> : <div className="first-run"><div className="first-run-heading"><Layers3 size={25} strokeWidth={1.3}/><div><h3>先建立你的素材库</h3><p>选择 NPK 或图片所在的文件夹，让每个结果都有可追溯的来源。</p></div></div><div className="setup-steps"><button onClick={() => navigate('library')}><span className="setup-step-status"><FolderPlus size={17}/></span><span><strong>添加素材来源</strong><small>只读扫描，保留原始文件</small></span><ChevronRight size={15}/></button><button onClick={() => navigate('models')}><span className="setup-step-status"><Cpu size={17}/></span><span><strong>加载图像引擎</strong><small>启用图像语义检索</small></span><ChevronRight size={15}/></button></div></div>}
+          })}</div> : response ? <div className="empty-state"><Search size={24} strokeWidth={1.3}/><h3>没有找到可用的候选</h3><p>确认素材目录已绑定或导入，或裁剪目标图片后重试。</p><button className="secondary-button" onClick={() => navigate('library')}>检查素材库 <ArrowRight size={14}/></button></div> : <div className="first-run"><div className="first-run-heading"><Layers3 size={25} strokeWidth={1.3}/><div><h3>{indexAvailable ? '绑定素材目录，复用已有索引' : '先建立你的素材库'}</h3><p>{indexAvailable ? '已有识别索引，选择对应的 NPK 文件夹即可绑定，无需重新训练或导入。' : '选择 NPK 或图片所在的文件夹，让每个结果都有可追溯的来源。'}</p></div></div><div className="setup-steps"><button onClick={() => navigate('library')}><span className="setup-step-status"><FolderPlus size={17}/></span><span><strong>{indexAvailable ? '绑定素材目录' : '添加素材来源'}</strong><small>{indexAvailable ? '复用已有索引，保留原始文件' : '只读扫描，保留原始文件'}</small></span><ChevronRight size={15}/></button><button onClick={() => navigate('models')}><span className="setup-step-status"><Cpu size={17}/></span><span><strong>{modelReady ? '图像引擎已就绪' : '加载图像引擎'}</strong><small>{modelReady ? '沿用当前本地图像模型' : '启用图像语义检索'}</small></span><ChevronRight size={15}/></button></div></div>}
         </section>
       </>}
 
-      {page === 'library' && <div className="settings-content"><div className="section-intro"><div><h2>素材库</h2><p>导入图片与 NPK，建立可反查的本地素材库。</p></div><span className="library-total"><strong className="num">{number.format(snapshot?.assetCount || 0)}</strong><span>{snapshot?.assetUnit || '帧'} 素材</span></span></div>
-        <section className="settings-panel"><div className="panel-title"><FolderPlus size={18}/><h3>添加素材文件夹</h3></div><p>索引只写入工作空间；源 NPK 和图片保持只读。再次导入会检查变动。</p><form onSubmit={event => void startImport(event)}><label htmlFor="library-path">素材文件夹路径</label><div className="path-input-row"><input id="library-path" value={libraryPath} onChange={event => setLibraryPath(event.target.value)} disabled={importing} placeholder="例如 E:\DNF\ImagePacks2" spellCheck={false}/><button className="secondary-button" type="button" onClick={() => void chooseFolder('library')} disabled={importing}>浏览</button></div><div className="form-bottom"><span>{modelReady ? '将提取图像语义特征' : '图像模型未加载，先建立颜色与轮廓索引'}</span><button className="primary-button" disabled={!libraryPath.trim() || importing || !snapshot}>{importing ? <LoaderCircle className="spin" size={16}/> : <Plus size={16}/>}开始导入</button></div></form>{importError && <p className="inline-error" role="alert">{importError}</p>}{importProgress()}</section>
-        <section className="source-section"><h3>已添加的来源</h3>{snapshot?.libraryRoots.length ? <div className="source-list">{snapshot.libraryRoots.map(root => <div key={root}><FolderOpen size={18}/><span title={root}>{root}</span><span className="subtle-label">只读</span></div>)}</div> : <p className="empty-line">尚未添加素材来源。输入文件夹路径后开始导入。</p>}</section>
-        <section className="results-section library-results"><div className="results-heading"><h3>已入库素材</h3><span className="result-meta">显示最近 {number.format(assets.length)} 帧</span></div>{assets.length ? <div className="asset-grid">{assets.map(asset => <button className={`asset-card ${selected?.id === asset.id ? 'is-selected' : ''}`} key={asset.id} onClick={() => select(asset)} aria-label={`查看素材 ${fileName(asset.innerPath || asset.path)}`}><div className="asset-image checkerboard">{asset.thumbnail ? <img src={asset.thumbnail} alt="" loading="lazy"/> : <FileImage size={28}/>}<span className="asset-type">{asset.innerPath ? 'NPK' : '图片'}</span></div><div className="asset-caption"><span>{fileName(asset.innerPath || asset.path)}</span><div><span>{asset.frameIndex == null ? '图片' : `帧 ${asset.frameIndex}`}</span><span className="num">{asset.width} × {asset.height}</span></div></div></button>)}</div> : <p className="empty-line">导入完成后，素材预览会显示在这里。</p>}</section>
+      {page === 'library' && <div className="settings-content"><div className="section-intro"><div><h2>素材库</h2><p>{indexAvailable ? '绑定素材目录，复用已有识别索引。' : '导入图片与 NPK，建立可反查的本地素材库。'}</p></div><span className="library-total"><strong className="num">{number.format(snapshot?.assetCount || 0)}</strong><span>{snapshot?.assetUnit || '帧'} 素材</span></span></div>
+        <section className="settings-panel"><div className="panel-title"><FolderPlus size={18}/><h3>{indexAvailable ? '绑定素材目录' : '添加素材文件夹'}</h3></div><p>{indexAvailable ? '识别索引已准备好。选择与索引匹配的 NPK 文件夹，无需重新训练或导入。' : '索引只写入工作空间；源 NPK 和图片保持只读。再次导入会检查变动。'}</p><form onSubmit={event => void startImport(event)}><label htmlFor="library-path">素材文件夹路径</label><div className="path-input-row"><input id="library-path" value={libraryPath} onChange={event => setLibraryPath(event.target.value)} disabled={sourceBusy} placeholder="例如 E:\DNF\ImagePacks2" spellCheck={false}/><button className="secondary-button" type="button" onClick={() => void chooseFolder('library')} disabled={sourceBusy}>浏览</button></div><div className="form-bottom"><span>{indexAvailable ? '只绑定素材路径，保留已有索引与模型' : modelReady ? '将提取图像语义特征' : '图像模型未加载，先建立颜色与轮廓索引'}</span><button className="primary-button" disabled={!libraryPath.trim() || sourceBusy || !snapshot}>{importing ? <LoaderCircle className="spin" size={16}/> : <Plus size={16}/>}<span>{indexAvailable ? importStarting ? '正在绑定' : '绑定素材目录' : '开始导入'}</span></button></div></form>{importError && <p className="inline-error" role="alert">{importError}</p>}{importProgress()}</section>
+        <MissingNpkNotice missingNpks={snapshot?.missingNpks} mismatchedNpks={snapshot?.mismatchedNpks}/>
+        <section className="source-section"><h3>已添加的来源</h3>{snapshot?.libraryRoots.length ? <><p className="source-note">移除来源不会修改原始 NPK 和图片；预建识别索引保留以便重新绑定。</p><div className="source-list">{snapshot.libraryRoots.map(root => <div key={root}><FolderOpen size={18}/><span title={root}>{root}</span><span className="subtle-label">只读</span><button type="button" className="text-button remove-source" aria-label={`移除来源 ${root}`} disabled={initializing || sourceBusy} onClick={() => void removeSource(root)}>{removingSource === root ? <LoaderCircle size={14} className="spin"/> : <X size={14}/>}<span>{removingSource === root ? '正在移除' : '移除来源'}</span></button></div>)}</div></> : <p className="empty-line">{indexAvailable ? '尚未绑定素材来源。输入对应的素材文件夹路径即可绑定。' : '尚未添加素材来源。输入文件夹路径后开始导入。'}</p>}{removeError && <p className="inline-error" role="alert">{removeError}</p>}</section>
+        <section className="results-section library-results"><div className="results-heading"><h3>已入库素材</h3><span className="result-meta">显示最近 {number.format(assets.length)} 帧</span></div>{assets.length ? <div className="asset-grid">{assets.map(asset => <button className={`asset-card ${selected?.id === asset.id ? 'is-selected' : ''}`} key={asset.id} onClick={() => select(asset)} aria-label={`查看素材 ${fileName(asset.innerPath || asset.path)}`}><div className="asset-image checkerboard">{asset.thumbnail ? <img src={asset.thumbnail} alt="" loading="lazy"/> : <FileImage size={28}/>}<span className="asset-type">{asset.innerPath ? 'NPK' : '图片'}</span></div><div className="asset-caption"><span>{fileName(asset.innerPath || asset.path)}</span><div><span>{asset.frameIndex == null ? '图片' : `帧 ${asset.frameIndex}`}</span><span className="num">{asset.width} × {asset.height}</span></div></div></button>)}</div> : <p className="empty-line">{indexAvailable ? '绑定素材目录后，已有索引中的素材预览会显示在这里。' : '导入完成后，素材预览会显示在这里。'}</p>}</section>
       </div>}
 
       {page === 'models' && <div className="settings-content model-settings"><div className="section-intro"><div><h2>识别引擎</h2><p>使用图像模型，在本地完成图片与截图识别。</p></div></div>
         <section className="model-status-panel"><div className="model-status-title"><Cpu size={22} strokeWidth={1.4}/><div><h3>{snapshot?.model.name || 'SigLIP 2'}</h3><p>图像语义 · 本地图片识别</p></div><span className={`model-state ${modelReady ? 'ready' : ''}`}><span className={`status-dot ${modelReady ? 'ready' : ''}`}/>{modelReady ? '已就绪' : '未加载'}</span></div><p className="model-message">{snapshot?.model.message || '等待本地引擎状态。'}</p></section>
         <section className="settings-panel"><h3>加载本地图像模型</h3><p>选择包含视觉 ONNX 模型的文件夹。</p><form onSubmit={event => void loadModel(event)}><label htmlFor="model-path">模型文件夹路径</label><div className="path-input-row"><input id="model-path" value={modelPath} onChange={event => setModelPath(event.target.value)} placeholder="E:\DNFAutoPlay\DNFVision\models\siglip2" disabled={modelLoading || importing} spellCheck={false}/><button type="button" className="secondary-button" disabled={modelLoading || importing} onClick={() => void chooseFolder('model')}>浏览</button></div><div className="form-bottom"><span>ONNX Runtime · Rust 原生调用</span><button className="primary-button" disabled={!modelPath.trim() || modelLoading || importing || !snapshot}>{modelLoading ? <LoaderCircle className="spin" size={16}/> : <Cpu size={16}/>}<span>{modelLoading ? '正在加载' : '加载模型'}</span></button></div></form>{modelError && <p className="inline-error" role="alert">{modelError}</p>}</section>
-        <section className="model-install"><h3>需要自己的素材库？</h3><p>便携识别包已附带当前图像模型和预建索引，可直接检索。自行添加 NPK 素材时，在训练与建库页面生成对应索引；无需运行源码脚本。</p><button type="button" className="secondary-button" onClick={() => navigate('training')}><Workflow size={15}/>训练与建库</button></section>
+        <section className="model-install"><h3>{indexAvailable ? '复用已有识别索引' : '建立自己的素材库'}</h3><p>{indexAvailable ? '已有识别索引无需重新训练或导入。图像引擎就绪后，只需在素材库绑定对应的素材目录即可开始检索。' : '首次使用时尚未添加素材来源。选择自己的图片或 NPK 文件夹并导入；需要为 NPK 建立图像语义索引时，进入训练与建库页面操作。'}</p><button type="button" className="secondary-button" onClick={() => navigate(indexAvailable ? 'library' : 'training')}>{indexAvailable ? <FolderOpen size={15}/> : <Workflow size={15}/>}<span>{indexAvailable ? '绑定素材目录' : '训练与建库'}</span></button></section>
         <ModelDownloads/>
         <section className="engine-capabilities"><h3>当前能力</h3><div><span>图片反查</span><span>{modelReady ? '语义特征 + 颜色精排' : '颜色与轮廓检索'}</span></div><div><span>资源定位</span><span>NPK / IMG / 帧号</span></div><div><span>原始资源</span><span>只读访问</span></div></section>
       </div>}

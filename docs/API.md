@@ -14,13 +14,17 @@ Rust core owns actual storage, model inference, resource decoding and ranking. B
 
 `SearchResponse { hits: SearchHit[], elapsedMs: number, engine: string, message: string }`
 
-`AppSnapshot { assetCount: number, model: ModelStatus, dataDir: string, libraryRoots: string[] }`
+`AppSnapshot { assetCount: number, model: ModelStatus, dataDir: string, libraryRoots: string[], indexAvailable: boolean, missingNpks: string[], mismatchedNpks: string[] }`
 
 `ImportProgress { processed: number, total: number, current: string }`
 
 `ImportReport { added: number, skipped: number, failed: number, cancelled: boolean, errors: string[] }`
 
 `JobStatus { running: boolean, progress: ImportProgress, report: ImportReport | null, error: string | null }`
+
+`DefaultExclusionRules { playerAvatar: boolean, playerWeapon: boolean, officialOnly: boolean }`
+
+`NpkExclusionItem.officialNpk: boolean` is classified by the Rust backend from the filename: `sprite.NPK` or `sprite_*.NPK`, case-insensitively. When `officialOnly` is enabled, other packages are wholly excluded with `defaultExcludedImg = imgTotal` and reason `非官方 NPK`; avatar/weapon exclusions are not added again. Disabling it restores the other rules without changing manual selections. New libraries default all three rules to `true`; saved rules, including explicit `false`, are preserved.
 
 ## Core interface
 
@@ -36,6 +40,14 @@ Rust core owns actual storage, model inference, resource decoding and ranking. B
 
 `Engine::list_assets(&self, limit: usize) -> anyhow::Result<Vec<Asset>>`
 
+`Engine::remove_library_root(&mut self, path: &Path) -> anyhow::Result<()>` disconnects a reusable compact index source while retaining its trained data for rebinding. Ordinary imported image sources remove their derived entries. Original files remain untouched. The source stays disconnected after reopening the library.
+
+`Engine::bind_library_root(&mut self, path: &Path) -> anyhow::Result<()>` checks saved NPK paths against the selected directory, then binds it to the existing compact index. Missing files produce `missingNpks` warnings; files differing from their saved stamps produce `mismatchedNpks` warnings. Neither warning prevents binding. Missing sources are skipped. A changed NPK is resolved per IMG using the saved inner path, payload length and SHA-256; identical IMG payloads reuse their existing features even if directory entries have moved. Only changed, unreadable or unverifiable IMG entries are omitted before filling candidate limits. No per-frame compatibility scan is performed. Rebinding a compatible directory clears the corresponding warnings. Other binding failures never start an import or modify the saved binding.
+
+Compact training updates an existing library incrementally by normalized IMG inner path, raw payload length and SHA-256. Unchanged IMG records retain their IDs and features; only added or changed IMG entries need feature extraction, and deleted entries are removed. NPK directory reordering updates entry positions without recomputing unchanged IMG features. An existing PQ codebook is reused with the same model. Compatibility comparison reads IMG payloads, without decoding or comparing individual frames.
+
+`CompactIndex::capture_img_identities(cancel, progress)` fills the `img_identity` table from reference NPK files whose stamps still match the indexed version. It reads raw IMG payloads without decoding pixels or running a model, and leaves views, visual records, source stamps and the PQ codebook intact. Existing indexes can be supplemented once with `cargo run --release -p vision-core --example compact_img_identity -- --data-dir <index-directory> --report <report.json>`; changed-package IMG checks are then performed on demand and cached by the current NPK stamp.
+
 Images in `thumbnail` are PNG data URLs. The `id` remains stable across re-imports. NPK hits preserve original archive path, exact IMG entry and frame number. Source files are never changed.
 
 ## Frontend API (root provides src/api.ts)
@@ -43,6 +55,12 @@ Images in `thumbnail` are PNG data URLs. The `id` remains stable across re-impor
 `api.status(): Promise<AppSnapshot>`
 
 `api.importFolder(path: string): Promise<JobStatus>`
+
+`api.startTraining(path: string, excludedNpks?: string[], defaultRules?: DefaultExclusionRules): Promise<JobStatus>` submits `officialOnly` with the other rule switches. Omitting `defaultRules` keeps the library's saved rules; explicit `false` is sent unchanged.
+
+`api.removeSource(path: string): Promise<AppSnapshot>` uses Tauri `remove_source` or `POST /api/sources/remove`. Removal requires an idle import/training job and returns the refreshed library status.
+
+`api.bindSource(path: string): Promise<AppSnapshot>` uses Tauri `bind_source` or `POST /api/sources/bind`, with the same idle gate. An unbound packaged index reports `indexAvailable: true`, `libraryRoots: []` and `assetCount: 0`; its trained model and vectors are retained.
 
 `api.job(): Promise<JobStatus>`
 

@@ -20,6 +20,9 @@ export default function NpkExclusionList({ preview: rawPreview, selected, rules,
   const preview = useMemo(() => {
     if (!rawPreview) return null;
     const items = rawPreview.items.map(item => {
+      if (rules.officialOnly && !item.officialNpk) {
+        return { ...item, defaultExcludedImg: item.imgTotal, defaultExcluded: true, defaultReasons: ['非官方 NPK'] };
+      }
       const count = (rules.playerAvatar ? item.avatarExcludedImg : 0) + (rules.playerWeapon ? item.weaponExcludedImg : 0) - (rules.playerAvatar && rules.playerWeapon ? item.bothExcludedImg : 0);
       return {
         ...item, defaultExcludedImg: count,
@@ -33,7 +36,7 @@ export default function NpkExclusionList({ preview: rawPreview, selected, rules,
       partialExcludedNpk: items.filter(item => !item.defaultExcluded && item.defaultExcludedImg > 0).length,
       defaultExcludedImg: items.reduce((sum, item) => sum + item.defaultExcludedImg, 0),
     };
-  }, [rawPreview, rules.playerAvatar, rules.playerWeapon]);
+  }, [rawPreview, rules.playerAvatar, rules.playerWeapon, rules.officialOnly]);
   const filtered = useMemo(() => {
     const search = query.trim().toLowerCase();
     return preview?.items.filter(item => {
@@ -50,8 +53,9 @@ export default function NpkExclusionList({ preview: rawPreview, selected, rules,
   const rows = filtered.slice(currentPage * pageSize, (currentPage + 1) * pageSize);
   const disabled = busy || loading;
   return <section className="npk-exclusions" aria-label="NPK 建库排除规则">
-    <div className="npk-exclusion-heading"><div><h3>默认排除规则</h3><p>新库默认勾选玩家时装和玩家武器，可分别取消，保留怪物武器。仅影响索引，不会删除原始文件。</p></div><button type="button" className="secondary-button" disabled={!canLoad || disabled} onClick={onLoad}>{loading ? <LoaderCircle size={15} className="spin"/> : preview ? <RefreshCw size={15}/> : <ListFilter size={15}/>}<span>{loading ? '正在读取 NPK 目录' : preview ? '刷新 NPK 清单' : '读取 NPK 清单'}</span></button></div>
-    <div className="npk-default-rules"><label><input type="checkbox" aria-label="排除玩家时装" checked={rules.playerAvatar} disabled={disabled} onChange={event => onRulesChange({ ...rules, playerAvatar: event.target.checked })}/>玩家时装</label><label><input type="checkbox" aria-label="排除玩家武器" checked={rules.playerWeapon} disabled={disabled} onChange={event => onRulesChange({ ...rules, playerWeapon: event.target.checked })}/>玩家武器</label><span>保留怪物武器</span></div>
+    <div className="npk-exclusion-heading"><div><h3>默认排除规则</h3><p>新库默认仅训练官方 NPK，并排除玩家时装和玩家武器，各规则可分别取消。仅影响索引，不会删除原始文件。</p></div><button type="button" className="secondary-button" disabled={!canLoad || disabled} onClick={onLoad}>{loading ? <LoaderCircle size={15} className="spin"/> : preview ? <RefreshCw size={15}/> : <ListFilter size={15}/>}<span>{loading ? '正在读取 NPK 目录' : preview ? '刷新 NPK 清单' : '读取 NPK 清单'}</span></button></div>
+    <div className="npk-default-rules"><label><input type="checkbox" aria-label="仅训练官方 NPK" checked={rules.officialOnly} disabled={disabled} onChange={event => onRulesChange({ ...rules, officialOnly: event.target.checked })}/>仅训练官方 NPK</label><label><input type="checkbox" aria-label="排除玩家时装" checked={rules.playerAvatar} disabled={disabled} onChange={event => onRulesChange({ ...rules, playerAvatar: event.target.checked })}/>玩家时装</label><label><input type="checkbox" aria-label="排除玩家武器" checked={rules.playerWeapon} disabled={disabled} onChange={event => onRulesChange({ ...rules, playerWeapon: event.target.checked })}/>玩家武器</label><span>保留怪物武器</span></div>
+    <p className="npk-exclusion-note">官方 NPK 指 sprite.NPK 和 sprite_*.NPK，文件名不分大小写。取消勾选可纳入其他 NPK。</p>
     {!preview && !loading && <p className="npk-exclusion-note">读取清单后显示该目录已保存的设置及实际命中名单。未修改开关时沿用已保存规则；开关更改会在开始建库时应用。其他 NPK 可在清单中自选整包排除。</p>}
     {loading && <p className="npk-exclusion-note" role="status">只读扫描 NPK 目录和 IMG 名单，不解码图片，不启动建库。</p>}
     {error && <p className="inline-error" role="alert">{error}</p>}

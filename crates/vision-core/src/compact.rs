@@ -1,5 +1,5 @@
 //! IMG-level compact semantic index. Source resources are always read-only.
-use crate::exclusions::DefaultExclusionRules;
+use crate::exclusions::{DefaultExclusionRules,is_official_npk};
 use crate::{model::Siglip, pq::ProductQuantizer, *};
 use anyhow::{anyhow, bail, Context, Result};
 use dnf_resource::{Img, NpkArchive};
@@ -7,11 +7,13 @@ use image::{imageops::FilterType, RgbaImage};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::RefCell,
     cmp::Ordering as CmpOrdering,
     collections::{BinaryHeap, HashMap, HashSet},
     fs,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{atomic::{AtomicBool, Ordering}, Arc},
     time::{Duration, Instant, UNIX_EPOCH},
 };
 use walkdir::WalkDir;
@@ -21,6 +23,7 @@ const POLICY: &str = "img-pq64-fullvisual-v3-no-avatar-weapon";
 const SCOPE: &str = "no-avatar-weapon-v3";
 const CODE_SIZE: usize = 64;
 const VIEW_BYTES: usize = 4 + 8 + 4 + CODE_SIZE;
+const AVAILABLE_IMG_SOURCE: &str = "i.source NOT IN (SELECT value FROM json_each(COALESCE((SELECT value FROM meta WHERE key='missing_source_ids'),'[]')))";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CompactStats {
@@ -48,6 +51,8 @@ pub struct CompactStats {
     pub policy: String,
     pub trained: bool,
     pub codec_revision: String,
+    pub img_identity_ready: u64,
+    pub img_identity_missing: u64,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CompactProgress {
@@ -61,6 +66,83 @@ pub struct CompactIndex {
     db: Connection,
     directory: PathBuf,
     pq: Option<ProductQuantizer>,
+    source_cache: RefCell<HashMap<i64, SourceArchiveCache>>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ImgIdentityCaptureReport {
+    pub imgs_total: u64,
+    pub imgs_eligible: u64,
+    pub imgs_ineligible: u64,
+    pub imgs_existing: u64,
+    pub imgs_added: u64,
+    pub imgs_failed: u64,
+    pub sources_checked: u64,
+    pub sources_skipped: u64,
+    pub cancelled: bool,
+    pub errors: Vec<String>,
+}
+
+struct SourceArchiveCache {
+    path: String,
+    current_stamp: Option<String>,
+    expected_stamp: String,
+    archive: Option<Arc<NpkArchive>>,
+    mapped: HashMap<i64, Option<usize>>,
+}
+
+struct ResolvedImg {
+    path: String,
+    current_stamp: String,
+    archive: Arc<NpkArchive>,
+    entry: usize,
+}
+
+impl ResolvedImg {
+    fn read(&self) -> Option<Img> {
+        if stamp(Path::new(&self.path)).ok().as_deref() != Some(&self.current_stamp) { return None; }
+        let img = self.archive.read_img(self.archive.entries().get(self.entry)?).ok()?;
+        if stamp(Path::new(&self.path)).ok().as_deref() != Some(&self.current_stamp) { return None; }
+        Some(img)
+    }
+    fn inner_path(&self) -> &str { &self.archive.entries()[self.entry].inner_path }
+}
+
+fn payload_digest(file: &mut fs::File, entry: &dnf_resource::NpkEntry) -> Result<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    file.seek(SeekFrom::Start(entry.offset))?;
+    let mut remaining = entry.size;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let limit = remaining.min(buffer.len() as u64) as usize;
+        let count = file.read(&mut buffer[..limit])?;
+        if count == 0 { bail!("IMG 原始内容已截断"); }
+        digest.update(&buffer[..count]);
+        remaining -= count as u64;
+    }
+    Ok(digest.finalize().to_vec())
+}
+
+fn inner_key(path: &str) -> String { path.replace('\\', "/").to_ascii_lowercase() }
+
+fn clear_source_warnings(db:&Connection,source:i64,relative:&str)->Result<()> {
+    for key in ["missing_npks","mismatched_npks"] {
+        let stored:Option<String>=db.query_row("SELECT value FROM meta WHERE key=?",[key],|row|row.get(0)).optional()?;
+        if let Some(stored)=stored {
+            let mut names:Vec<String>=serde_json::from_str(&stored)?;
+            names.retain(|name|inner_key(name)!=inner_key(relative));
+            db.execute("UPDATE meta SET value=? WHERE key=?",params![serde_json::to_string(&names)?,key])?;
+        }
+    }
+    for key in ["missing_source_ids","mismatched_source_ids"] {
+        let stored:Option<String>=db.query_row("SELECT value FROM meta WHERE key=?",[key],|row|row.get(0)).optional()?;
+        if let Some(stored)=stored {
+            let mut ids:Vec<i64>=serde_json::from_str(&stored)?;ids.retain(|id|*id!=source);
+            db.execute("UPDATE meta SET value=? WHERE key=?",params![serde_json::to_string(&ids)?,key])?;
+        }
+    }
+    Ok(())
 }
 
 pub fn is_avatar_npk(name: &str) -> bool {
@@ -319,7 +401,9 @@ impl CompactIndex {
                 entry INTEGER NOT NULL,frames INTEGER NOT NULL,version INTEGER NOT NULL,state INTEGER NOT NULL DEFAULT 0,
                 views BLOB NOT NULL DEFAULT X'',sampled INTEGER NOT NULL DEFAULT 0,transparent INTEGER NOT NULL DEFAULT 0,
                 errors INTEGER NOT NULL DEFAULT 0,error TEXT,UNIQUE(source,entry));
-            CREATE INDEX IF NOT EXISTS img_state ON imgs(state);")?;
+            CREATE INDEX IF NOT EXISTS img_state ON imgs(state);
+            CREATE TABLE IF NOT EXISTS img_identity(img INTEGER PRIMARY KEY REFERENCES imgs(id) ON DELETE CASCADE,
+                inner_path TEXT NOT NULL,payload_bytes INTEGER NOT NULL,sha256 BLOB NOT NULL);")?;
         let columns = {
             let mut q = db.prepare("PRAGMA table_info(imgs)")?;
             let rows = q
@@ -385,6 +469,7 @@ impl CompactIndex {
             db,
             directory: directory.to_owned(),
             pq,
+            source_cache: RefCell::new(HashMap::new()),
         })
     }
     fn meta(&self, key: &str) -> Result<Option<String>> {
@@ -395,6 +480,186 @@ impl CompactIndex {
     }
     pub fn root(&self) -> Result<Option<String>> {
         self.meta("root")
+    }
+    pub fn capture_img_identities(
+        &mut self,
+        cancel: &AtomicBool,
+        progress: impl Fn(CompactProgress),
+    ) -> Result<ImgIdentityCaptureReport> {
+        let mut report = ImgIdentityCaptureReport::default();
+        report.imgs_total = self.db.query_row("SELECT COUNT(*) FROM imgs",[],|row|row.get(0))?;
+        report.imgs_eligible = self.db.query_row("SELECT COUNT(*) FROM imgs WHERE state=1 OR length(fprints)>0",[],|row|row.get(0))?;
+        report.imgs_ineligible = report.imgs_total-report.imgs_eligible;
+        report.imgs_existing = self.db.query_row("SELECT COUNT(*) FROM imgs i JOIN img_identity d ON d.img=i.id WHERE i.state=1 OR length(i.fprints)>0",[],|row|row.get(0))?;
+        let sources = {
+            let mut query = self.db.prepare("SELECT DISTINCT s.id,s.path,s.stamp FROM sources s JOIN imgs i ON i.source=s.id LEFT JOIN img_identity d ON d.img=i.id WHERE (i.state=1 OR length(i.fprints)>0) AND d.img IS NULL ORDER BY s.id")?;
+            let rows=query.query_map([],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        for (number,(source,path,expected)) in sources.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) { report.cancelled=true; break; }
+            progress(CompactProgress{phase:"img_identity".into(),processed:number as u64,total:sources.len() as u64,current:path.clone()});
+            report.sources_checked+=1;
+            let rows={let mut query=self.db.prepare("SELECT i.id,i.entry FROM imgs i LEFT JOIN img_identity d ON d.img=i.id WHERE i.source=? AND (i.state=1 OR length(i.fprints)>0) AND d.img IS NULL ORDER BY i.entry")?;
+                let rows=query.query_map([source],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,usize>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;rows};
+            if stamp(Path::new(path)).ok().as_ref()!=Some(expected) {
+                report.sources_skipped+=1;report.imgs_failed+=rows.len() as u64;
+                if report.errors.len()<100 { report.errors.push(format!("参考 NPK 缺失或版本已变化，未补身份：{path}")); }
+                continue;
+            }
+            let archive=match NpkArchive::open(path) {Ok(archive)=>archive,Err(error)=>{report.sources_skipped+=1;report.imgs_failed+=rows.len() as u64;if report.errors.len()<100{report.errors.push(format!("{path}：{error}"));}continue;}};
+            let mut file=fs::File::open(path)?;
+            let mut captured=Vec::new();
+            let mut digests=HashMap::<(u64,u64),Vec<u8>>::new();
+            for (id,ordinal) in rows {
+                if cancel.load(Ordering::Relaxed) { report.cancelled=true;break; }
+                let result=(|| -> Result<_> {let entry=archive.entries().get(ordinal).context("参考 IMG 序号不存在")?;
+                    let key=(entry.offset,entry.size);
+                    let digest=if let Some(digest)=digests.get(&key){digest.clone()}else{let digest=payload_digest(&mut file,entry)?;digests.insert(key,digest.clone());digest};
+                    Ok((id,entry.inner_path.clone(),entry.size,digest))})();
+                match result {Ok(row)=>captured.push(row),Err(error)=>{report.imgs_failed+=1;if report.errors.len()<100{report.errors.push(format!("{path} IMG {ordinal}：{error:#}"));}}}
+            }
+            if stamp(Path::new(path)).ok().as_ref()!=Some(expected) {
+                report.sources_skipped+=1;report.imgs_failed+=captured.len() as u64;
+                if report.errors.len()<100{report.errors.push(format!("补身份期间 NPK 已变化，未保存：{path}"));}
+                continue;
+            }
+            let transaction=self.db.transaction()?;
+            for (id,name,bytes,digest) in captured {
+                report.imgs_added+=transaction.execute("INSERT OR IGNORE INTO img_identity VALUES(?,?,?,?)",params![id,name,bytes,digest])? as u64;
+            }
+            transaction.commit()?;
+            if report.cancelled {break;}
+        }
+        self.source_cache.get_mut().clear();
+        progress(CompactProgress{phase:"img_identity".into(),processed:report.sources_checked,total:sources.len() as u64,current:"IMG 身份记录完成".into()});
+        Ok(report)
+    }
+
+    fn resolve_img(
+        &self,id:i64,source:i64,path:&str,expected:&str,old_entry:usize,
+        stamps:&mut HashMap<i64,Option<String>>,
+    ) -> Result<Option<ResolvedImg>> {
+        let current=stamps.entry(source).or_insert_with(||stamp(Path::new(path)).ok()).clone();
+        let mut cache=self.source_cache.borrow_mut();
+        let refresh=cache.get(&source).is_none_or(|cached|cached.path!=path || cached.current_stamp!=current || cached.expected_stamp!=expected);
+        if refresh {
+            cache.insert(source,SourceArchiveCache{path:path.into(),current_stamp:current.clone(),expected_stamp:expected.into(),archive:current.as_ref().and_then(|_|NpkArchive::open(path).ok()).map(Arc::new),mapped:HashMap::new()});
+        }
+        let cached=cache.get_mut(&source).unwrap();
+        let (Some(current),Some(archive))=(&cached.current_stamp,&cached.archive) else{return Ok(None);};
+        let entry=if current==expected {
+            archive.entries().get(old_entry).map(|_|old_entry)
+        } else if let Some(mapped)=cached.mapped.get(&id) { *mapped }
+        else {
+            let identity:Option<(String,u64,Vec<u8>)>=self.db.query_row("SELECT inner_path,payload_bytes,sha256 FROM img_identity WHERE img=?",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
+            let mut found=None;
+            if let Some((name,bytes,digest))=identity {
+                if digest.len()==32 {
+                    if let Ok(mut file)=fs::File::open(path) {
+                        for (ordinal,item) in archive.entries().iter().enumerate().filter(|(_,item)|item.size==bytes && inner_key(&item.inner_path)==inner_key(&name)) {
+                            if payload_digest(&mut file,item).ok().as_ref()==Some(&digest) {found=Some(ordinal);break;}
+                        }
+                    }
+                }
+            }
+            if stamp(Path::new(path)).ok().as_deref()!=Some(current) {found=None;}
+            cached.mapped.insert(id,found);
+            found
+        };
+        Ok(entry.map(|entry|ResolvedImg{path:path.into(),current_stamp:current.clone(),archive:Arc::clone(archive),entry}))
+    }
+    fn resolve_candidate(&self,id:i64,stamps:&mut HashMap<i64,Option<String>>) -> Result<Option<ResolvedImg>> {
+        let context:Option<(i64,String,String,usize)>=self.db.query_row("SELECT i.source,s.path,s.stamp,i.entry FROM imgs i JOIN sources s ON s.id=i.source WHERE i.id=?",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional()?;
+        let Some((source,path,expected,entry))=context else{return Ok(None);};
+        self.resolve_img(id,source,&path,&expected,entry,stamps)
+    }
+    pub fn source_bound(&self) -> Result<bool> {
+        Ok(self.root()?.is_some() && self.meta("source_bound")?.as_deref() != Some("0"))
+    }
+    pub fn missing_npks(&self) -> Result<Vec<String>> {
+        if !self.source_bound()? { return Ok(Vec::new()); }
+        self.meta("missing_npks")?.map(|json| serde_json::from_str(&json).context("已保存的缺失 NPK 清单无效"))
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+    pub fn mismatched_npks(&self) -> Result<Vec<String>> {
+        if !self.source_bound()? { return Ok(Vec::new()); }
+        self.meta("mismatched_npks")?.map(|json| serde_json::from_str(&json).context("已保存的版本不匹配 NPK 清单无效"))
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+    pub fn index_available(&self) -> Result<bool> {
+        Ok(self.root()?.is_some() && self.pq.is_some() && self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM imgs WHERE state=1 OR length(fprints)>0)", [], |row| row.get::<_, bool>(0)
+        )?)
+    }
+    pub(crate) fn unbind_root(&mut self) -> Result<()> {
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES('source_bound','0')", [])?;
+        Ok(())
+    }
+    /// Reuse saved features by validating only the indexed NPK paths and stamps.
+    /// Folder scanning, archive decoding and model work are deliberately absent.
+    pub(crate) fn bind_root(&mut self, root: &Path) -> Result<()> {
+        let previous = self.root()?.context("没有可绑定的现成索引，请先建立素材索引")?;
+        let root = root.canonicalize().context("素材来源目录不存在")?;
+        if !root.is_dir() { bail!("请选择素材来源文件夹"); }
+        let sources = {
+            let mut query = self.db.prepare("SELECT id,path,stamp FROM sources ORDER BY id")?;
+            let rows = query.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let mut mapped = Vec::with_capacity(sources.len());
+        let mut missing = Vec::new();
+        let mut missing_ids = Vec::new();
+        let mut mismatched = Vec::new();
+        let mut mismatched_ids = Vec::new();
+        for (id, path, expected) in sources {
+            let relative = crate::exclusions::relative_npk_path(Path::new(&previous), Path::new(&path))?;
+            if !Path::new(&relative).components().all(|part| matches!(part, std::path::Component::Normal(_))) {
+                bail!("索引中的 NPK 相对路径无效：{relative}");
+            }
+            let selected_path = root.join(&relative);
+            let target = match selected_path.canonicalize() {
+                Ok(target) => target,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    missing.push(relative);
+                    missing_ids.push(id);
+                    mapped.push((id, label(&selected_path)));
+                    continue;
+                }
+                Err(error) => return Err(error).with_context(|| format!("无法读取素材来源 NPK：{relative}")),
+            };
+            if !target.starts_with(&root) { bail!("NPK 位于素材来源目录之外：{relative}"); }
+            if stamp(&target)? != expected {
+                mismatched.push(relative);
+                mismatched_ids.push(id);
+            }
+            mapped.push((id, label(&target)));
+        }
+        let transaction = self.db.transaction()?;
+        for (id, path) in mapped {
+            transaction.execute("UPDATE sources SET path=? WHERE id=?", params![path, id])?;
+        }
+        transaction.execute("INSERT OR REPLACE INTO meta VALUES('root',?)", [label(&root)])?;
+        transaction.execute("INSERT OR REPLACE INTO meta VALUES('source_bound','1')", [])?;
+        missing.sort();
+        transaction.execute("INSERT OR REPLACE INTO meta VALUES('missing_npks',?)", [serde_json::to_string(&missing)?])?;
+        transaction.execute("INSERT OR REPLACE INTO meta VALUES('missing_source_ids',?)", [serde_json::to_string(&missing_ids)?])?;
+        mismatched.sort();
+        transaction.execute("INSERT OR REPLACE INTO meta VALUES('mismatched_npks',?)", [serde_json::to_string(&mismatched)?])?;
+        transaction.execute("INSERT OR REPLACE INTO meta VALUES('mismatched_source_ids',?)", [serde_json::to_string(&mismatched_ids)?])?;
+        transaction.commit()?;
+        self.source_cache.get_mut().clear();
+        Ok(())
+    }
+    pub(crate) fn clear_library(&mut self) -> Result<()> {
+        let transaction = self.db.transaction()?;
+        transaction.execute("DELETE FROM sources", [])?;
+        transaction.execute("DELETE FROM meta WHERE key NOT IN ('policy','codec_revision')", [])?;
+        transaction.commit()?;
+        self.pq = None;
+        self.source_cache.get_mut().clear();
+        Ok(())
     }
     pub fn stats(&self) -> Result<CompactStats> {
         let scalar = |sql: &str| -> Result<u64> { Ok(self.db.query_row(sql, [], |r| r.get(0))?) };
@@ -425,6 +690,8 @@ impl CompactIndex {
             policy: POLICY.into(),
             trained: self.pq.is_some(),
             codec_revision: self.meta("codec_revision")?.unwrap_or_default(),
+            img_identity_ready: scalar("SELECT COUNT(*) FROM img_identity d JOIN imgs i ON i.id=d.img WHERE i.state=1 OR length(i.fprints)>0")?,
+            img_identity_missing: scalar("SELECT COUNT(*) FROM imgs i LEFT JOIN img_identity d ON d.img=i.id WHERE (i.state=1 OR length(i.fprints)>0) AND d.img IS NULL")?,
         })
     }
     fn check_budget(&self) -> Result<()> {
@@ -489,10 +756,10 @@ impl CompactIndex {
         let previous_rules = self.saved_default_rules()?;
         let rules_changed = &previous_rules != rules;
         let sources = {
-            let mut query = self.db.prepare("SELECT id,path FROM sources")?;
+            let mut query = self.db.prepare("SELECT id,path,stamp FROM sources")?;
             let rows = query
                 .query_map([], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_,String>(2)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
@@ -500,11 +767,13 @@ impl CompactIndex {
         let transaction = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        for (id, path) in sources {
+        for (id, path, expected_stamp) in sources {
             let relative =
                 crate::exclusions::relative_npk_path(Path::new(&root_label), Path::new(&path))?
                     .to_ascii_lowercase();
-            if selected_keys.contains(&relative) {
+            let filename=Path::new(&path).file_name().unwrap_or_default().to_string_lossy();
+            let whole_rule_excluded=rules.excludes_npk(&filename);
+            if selected_keys.contains(&relative) || whole_rule_excluded {
                 transaction.execute("DELETE FROM imgs WHERE source=?", [id])?;
                 transaction.execute(
                     "UPDATE sources SET excluded=1,img_excluded=img_total WHERE id=?",
@@ -516,19 +785,28 @@ impl CompactIndex {
                     [id],
                 )?;
             }
-            if !selected_keys.contains(&relative) && rules_changed {
+            if !selected_keys.contains(&relative) && !whole_rule_excluded && rules_changed {
                 let avatar_npk = is_avatar_npk(
                     &Path::new(&path)
                         .file_name()
                         .unwrap_or_default()
                         .to_string_lossy(),
                 );
+                let old_rows={let mut query=transaction.prepare("SELECT i.id,i.entry,d.inner_path FROM imgs i LEFT JOIN img_identity d ON d.img=i.id WHERE i.source=?")?;
+                    let rows=query.query_map([id],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,usize>(1)?,row.get::<_,Option<String>>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;rows};
+                let mut removed_by_identity=0u64;
+                for (img,_,name) in &old_rows {
+                    if name.as_deref().is_some_and(|name|rules.excludes_img(avatar_npk,name)) {
+                        removed_by_identity+=transaction.execute("DELETE FROM imgs WHERE id=?",[img])? as u64;
+                    }
+                }
                 match NpkArchive::open(&path) {
                     Ok(archive) => {
                         let mut total = 0u64;
                         let mut skipped = 0u64;
-                        let mut changed = previous_keys.contains(&relative);
-                        for (ordinal, entry) in
+                        let mut changed = previous_keys.contains(&relative)
+                            || previous_rules.excludes_npk(&filename)!=whole_rule_excluded;
+                        for (_ordinal, entry) in
                             archive.entries().iter().enumerate().filter(|(_, e)| {
                                 e.inner_path.to_ascii_lowercase().ends_with(".img")
                             })
@@ -539,10 +817,13 @@ impl CompactIndex {
                                 != previous_rules.excludes_img(avatar_npk, &entry.inner_path);
                             if excluded {
                                 skipped += 1;
-                                transaction.execute(
-                                    "DELETE FROM imgs WHERE source=? AND entry=?",
-                                    params![id, ordinal],
-                                )?;
+                            }
+                        }
+                        let unchanged_stamp=stamp(Path::new(&path)).ok().as_deref()==Some(expected_stamp.as_str());
+                        for (img,ordinal,identity_name) in old_rows.iter().filter(|(_,_,name)|name.is_none()) {
+                            let name=identity_name.as_deref().or_else(||if unchanged_stamp{archive.entries().get(*ordinal).map(|entry|entry.inner_path.as_str())}else{None});
+                            if name.is_some_and(|name|rules.excludes_img(avatar_npk,name)) {
+                                transaction.execute("DELETE FROM imgs WHERE id=?",[img])?;
                             }
                         }
                         if changed {
@@ -551,10 +832,9 @@ impl CompactIndex {
                         }
                     }
                     Err(error) => {
-                        // A changed/unreadable source cannot retain old searchable rows.
-                        // The normal catalogue retry records its precise source error.
-                        transaction.execute("DELETE FROM imgs WHERE source=?", [id])?;
-                        transaction.execute("UPDATE sources SET catalogued=0,img_total=0,img_excluded=0,error=? WHERE id=?", params![error.to_string(),id])?;
+                        // Preserve previously committed identity/features on an unreadable
+                        // package. Runtime compatibility already excludes its unavailable IMG.
+                        transaction.execute("UPDATE sources SET catalogued=0,img_excluded=MIN(img_total,img_excluded+?),excluded=CASE WHEN ? THEN 1 ELSE excluded END,error=? WHERE id=?", params![removed_by_identity,rules.player_avatar && avatar_npk,error.to_string(),id])?;
                     }
                 }
             }
@@ -569,8 +849,90 @@ impl CompactIndex {
             [serde_json::to_string(rules)?],
         )?;
         transaction.commit()?;
+        self.source_cache.get_mut().clear();
         self.catalogue_selected(&root, &selected, rules, cancel, progress)
     }
+    fn reconcile_catalogue_source(
+        &mut self,root:&Path,path:&Path,source_stamp:&str,prior:Option<(i64,String,i64,i64,i64)>,
+        excluded:bool,avatar_npk:bool,rules:&DefaultExclusionRules,cancel:&AtomicBool,
+        progress:&impl Fn(CompactProgress),
+    )->Result<bool> {
+        if cancel.load(Ordering::Relaxed){return Ok(false);}
+        let path_text=label(path);
+        let relative=crate::exclusions::relative_npk_path(root,path)?;
+        let archive=match NpkArchive::open(path) {
+            Ok(archive)=>archive,
+            Err(error)=>{
+                if prior.as_ref().is_some_and(|old|old.3>0) && !excluded {
+                    return Err(error).with_context(||format!("NPK 无法读取，保留该包旧索引：{path_text}"));
+                }
+                let transaction=self.db.transaction()?;
+                let source=if let Some((id,_,_,_,_))=prior {id}else{
+                    transaction.execute("INSERT INTO sources(path,stamp) VALUES(?,?)",params![path_text,source_stamp])?;transaction.last_insert_rowid()
+                };
+                transaction.execute("UPDATE sources SET stamp=?,catalogued=1,excluded=?,error=? WHERE id=?",params![source_stamp,excluded,error.to_string(),source])?;
+                clear_source_warnings(&transaction,source,&relative)?;
+                transaction.commit()?;self.source_cache.get_mut().clear();
+                return Ok(true);
+            }
+        };
+        let unchanged_stamp=prior.as_ref().is_some_and(|old|old.1==source_stamp);
+        let mut file=fs::File::open(path)?;
+        let transaction=self.db.transaction()?;
+        let source=if let Some((id,_,_,_,_))=prior {id}else{
+            transaction.execute("INSERT INTO sources(path,stamp) VALUES(?,?)",params![path_text,source_stamp])?;transaction.last_insert_rowid()
+        };
+        let old_rows={let mut query=transaction.prepare("SELECT i.id,i.entry,d.inner_path,d.payload_bytes,d.sha256 FROM imgs i LEFT JOIN img_identity d ON d.img=i.id WHERE i.source=? ORDER BY i.entry")?;
+            let rows=query.query_map([source],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,usize>(1)?,row.get::<_,Option<String>>(2)?,row.get::<_,Option<u64>>(3)?,row.get::<_,Option<Vec<u8>>>(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;rows};
+        let mut by_ordinal=HashMap::new();
+        let mut by_identity=HashMap::<(String,u64,Vec<u8>),Vec<(i64,usize)>>::new();
+        for (id,ordinal,name,bytes,digest) in old_rows {
+            by_ordinal.insert(ordinal,id);
+            if let (Some(name),Some(bytes),Some(digest))=(name,bytes,digest) {
+                if digest.len()==32{by_identity.entry((inner_key(&name),bytes,digest)).or_default().push((id,ordinal));}
+            }
+        }
+        // Every old ordinal is parked outside the nonnegative directory range,
+        // so swaps and arbitrary entry reordering cannot violate UNIQUE(source,entry).
+        transaction.execute("UPDATE imgs SET entry=-id-1 WHERE source=?",[source])?;
+        let mut total=0u64;let mut skipped=0u64;
+        let mut digests=HashMap::<(u64,u64),Vec<u8>>::new();
+        for (ordinal,item) in archive.entries().iter().enumerate().filter(|(_,item)|item.inner_path.to_ascii_lowercase().ends_with(".img")) {
+            progress(CompactProgress{phase:"catalogue".into(),processed:ordinal as u64,total:archive.entries().len() as u64,current:format!("{path_text} :: {}",item.inner_path)});
+            if cancel.load(Ordering::Relaxed){drop(transaction);return Ok(false);}
+            total+=1;
+            if excluded || rules.excludes_img(avatar_npk,&item.inner_path){skipped+=1;continue;}
+            if unchanged_stamp {
+                if let Some(id)=by_ordinal.get(&ordinal) {
+                    transaction.execute("UPDATE imgs SET entry=? WHERE id=?",params![ordinal,id])?;
+                    continue;
+                }
+            }
+            let range=(item.offset,item.size);
+            let digest=if let Some(digest)=digests.get(&range){digest.clone()}else{let digest=payload_digest(&mut file,item)?;digests.insert(range,digest.clone());digest};
+            let key=(inner_key(&item.inner_path),item.size,digest.clone());
+            let kept=if unchanged_stamp {None}else{by_identity.get_mut(&key).and_then(|candidates|{
+                if candidates.is_empty(){None}else{let position=candidates.iter().position(|(_,old_entry)|*old_entry==ordinal).unwrap_or(0);Some(candidates.remove(position).0)}
+            })};
+            if let Some(id)=kept {
+                transaction.execute("UPDATE imgs SET entry=? WHERE id=?",params![ordinal,id])?;
+                continue;
+            }
+            let id=match archive.read_img(item) {
+                Ok(img)=>{transaction.execute("INSERT INTO imgs(source,entry,frames,version) VALUES(?,?,?,?)",params![source,ordinal,img.frame_count(),img.version()])?;transaction.last_insert_rowid()}
+                Err(error)=>{transaction.execute("INSERT INTO imgs(source,entry,frames,version,state,error) VALUES(?,?,0,0,2,?)",params![source,ordinal,error.to_string()])?;transaction.last_insert_rowid()}
+            };
+            transaction.execute("INSERT INTO img_identity VALUES(?,?,?,?)",params![id,item.inner_path,item.size,digest])?;
+        }
+        if cancel.load(Ordering::Relaxed){drop(transaction);return Ok(false);}
+        if stamp(path)?!=source_stamp{bail!("NPK 在增量清点期间变化，该包更新已回滚：{path_text}");}
+        transaction.execute("DELETE FROM imgs WHERE source=? AND entry<0",[source])?;
+        transaction.execute("UPDATE sources SET stamp=?,catalogued=1,img_total=?,img_excluded=?,excluded=?,error=NULL WHERE id=?",params![source_stamp,total,skipped,excluded || (total>0 && total==skipped),source])?;
+        clear_source_warnings(&transaction,source,&relative)?;
+        transaction.commit()?;self.source_cache.get_mut().clear();
+        Ok(true)
+    }
+
     fn catalogue_selected(
         &mut self,
         root: &Path,
@@ -579,6 +941,7 @@ impl CompactIndex {
         cancel: &AtomicBool,
         progress: impl Fn(CompactProgress),
     ) -> Result<CompactStats> {
+        self.source_cache.get_mut().clear();
         let root = root.canonicalize()?;
         let root_label = label(&root);
         if self.meta("root")?.is_some_and(|v| v != root_label) {
@@ -586,8 +949,13 @@ impl CompactIndex {
         }
         self.db
             .execute("INSERT OR IGNORE INTO meta VALUES('root',?)", [&root_label])?;
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES('source_bound','1')", [])?;
         let scope_changed = self.meta("scope")?.as_deref() != Some(SCOPE);
         let files = crate::exclusions::npk_paths(&root)?;
+        let mut warned_sources=HashSet::<i64>::new();
+        for key in ["missing_source_ids","mismatched_source_ids"] {
+            if let Some(json)=self.meta(key)?{warned_sources.extend(serde_json::from_str::<Vec<i64>>(&json)?);}
+        }
         let selected: HashSet<_> = selected.iter().map(|v| v.to_ascii_lowercase()).collect();
         for (i, path) in files.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
@@ -602,149 +970,32 @@ impl CompactIndex {
             let path_text = label(path);
             let source_stamp = stamp(path)?;
             let avatar_npk = is_avatar_npk(&path.file_name().unwrap_or_default().to_string_lossy());
-            let excluded = (rules.player_avatar && avatar_npk)
+            let excluded = rules.excludes_npk(&path.file_name().unwrap_or_default().to_string_lossy())
                 || selected.contains(
                     &crate::exclusions::relative_npk_path(&root, path)?.to_ascii_lowercase(),
                 );
-            let prior: Option<(i64, String, i64, i64)> = self
+            let prior: Option<(i64, String, i64, i64,i64)> = self
                 .db
                 .query_row(
-                    "SELECT id,stamp,catalogued,img_total FROM sources WHERE path=?",
+                    "SELECT id,stamp,catalogued,img_total,excluded FROM sources WHERE path=?",
                     [&path_text],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?,r.get(4)?)),
                 )
                 .optional()?;
-            if prior.as_ref().is_some_and(|v| {
-                v.1 == source_stamp && (v.2 == 1 || v.3 > 0) && !(excluded && v.3 == 0)
-            }) {
-                if scope_changed || prior.as_ref().unwrap().2 == 0 {
-                    let source_id = prior.as_ref().unwrap().0;
-                    if excluded {
-                        self.db
-                            .execute("DELETE FROM imgs WHERE source=?", [source_id])?;
-                        self.db.execute(
-                            "UPDATE sources SET catalogued=1,img_excluded=img_total,excluded=1 WHERE id=?",
-                            [source_id],
-                        )?;
-                    } else {
-                        let archive = NpkArchive::open(path)?;
-                        let transaction = self.db.transaction()?;
-                        let mut total = 0u64;
-                        let mut skipped = 0u64;
-                        for (ordinal, entry) in
-                            archive.entries().iter().enumerate().filter(|(_, e)| {
-                                e.inner_path.to_ascii_lowercase().ends_with(".img")
-                            })
-                        {
-                            if cancel.load(Ordering::Relaxed) {
-                                drop(transaction);
-                                return self.stats();
-                            }
-                            total += 1;
-                            if rules.excludes_img(avatar_npk, &entry.inner_path) {
-                                skipped += 1;
-                                transaction.execute(
-                                    "DELETE FROM imgs WHERE source=? AND entry=?",
-                                    params![source_id, ordinal],
-                                )?;
-                            } else if !transaction.query_row(
-                                "SELECT EXISTS(SELECT 1 FROM imgs WHERE source=? AND entry=?)",
-                                params![source_id, ordinal],
-                                |r| r.get::<_, bool>(0),
-                            )? {
-                                match archive.read_img(entry) {
-                                    Ok(img) => {
-                                        transaction.execute("INSERT INTO imgs(source,entry,frames,version) VALUES(?,?,?,?)",params![source_id,ordinal,img.frame_count(),img.version()])?;
-                                    }
-                                    Err(error) => {
-                                        transaction.execute("INSERT INTO imgs(source,entry,frames,version,state,error) VALUES(?,?,0,0,2,?)",params![source_id,ordinal,error.to_string()])?;
-                                    }
-                                }
-                            }
-                        }
-                        transaction.execute(
-                            "UPDATE sources SET catalogued=1,img_total=?,img_excluded=?,excluded=? WHERE id=?",
-                            params![total, skipped, total > 0 && total == skipped, source_id],
-                        )?;
-                        transaction.commit()?;
-                    }
+            if prior.as_ref().is_some_and(|old|old.1==source_stamp && (old.2==1 || old.3>0) && !(excluded && old.3==0)) {
+                if scope_changed || prior.as_ref().unwrap().2==0 || (excluded && prior.as_ref().unwrap().4==0) {
+                    self.check_budget()?;
+                    if !self.reconcile_catalogue_source(&root,path,&source_stamp,prior,excluded,avatar_npk,rules,cancel,&progress)? {return self.stats();}
+                } else if warned_sources.remove(&prior.as_ref().unwrap().0) {
+                    let source=prior.as_ref().unwrap().0;
+                    let transaction=self.db.transaction()?;
+                    clear_source_warnings(&transaction,source,&crate::exclusions::relative_npk_path(&root,path)?)?;
+                    transaction.commit()?;self.source_cache.get_mut().clear();
                 }
                 continue;
             }
             self.check_budget()?;
-            let transaction = self.db.transaction()?;
-            if let Some(prior) = prior {
-                transaction.execute("DELETE FROM sources WHERE id=?", [prior.0])?;
-            }
-            transaction.execute(
-                "INSERT INTO sources(path,stamp,excluded) VALUES(?,?,?)",
-                params![path_text, source_stamp, excluded],
-            )?;
-            let source_id = transaction.last_insert_rowid();
-            let mut total = 0u64;
-            let mut skipped = 0u64;
-            if excluded {
-                match NpkArchive::open(path) {
-                    Ok(archive) => {
-                        total = archive
-                            .entries()
-                            .iter()
-                            .filter(|entry| entry.inner_path.to_ascii_lowercase().ends_with(".img"))
-                            .count() as u64;
-                        skipped = total;
-                    }
-                    Err(error) => {
-                        transaction.execute(
-                            "UPDATE sources SET error=? WHERE id=?",
-                            params![error.to_string(), source_id],
-                        )?;
-                    }
-                }
-            } else {
-                match NpkArchive::open(path) {
-                    Ok(archive) => {
-                        for (entry_index, entry) in
-                            archive.entries().iter().enumerate().filter(|(_, e)| {
-                                e.inner_path.to_ascii_lowercase().ends_with(".img")
-                            })
-                        {
-                            if cancel.load(Ordering::Relaxed) {
-                                drop(transaction);
-                                return self.stats();
-                            }
-                            total += 1;
-                            if rules.excludes_img(avatar_npk, &entry.inner_path) {
-                                skipped += 1;
-                                continue;
-                            }
-                            match archive.read_img(entry) {
-                                Ok(img) => {
-                                    transaction.execute("INSERT INTO imgs(source,entry,frames,version) VALUES(?,?,?,?)",params![source_id,entry_index,img.frame_count(),img.version()])?;
-                                }
-                                Err(error) => {
-                                    transaction.execute("INSERT INTO imgs(source,entry,frames,version,state,error) VALUES(?,?,0,0,2,?)",params![source_id,entry_index,error.to_string()])?;
-                                }
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        transaction.execute(
-                            "UPDATE sources SET error=? WHERE id=?",
-                            params![error.to_string(), source_id],
-                        )?;
-                    }
-                }
-            }
-            transaction.execute(
-                "UPDATE sources SET catalogued=1,img_total=?,img_excluded=?,excluded=? WHERE id=?",
-                params![
-                    total,
-                    skipped,
-                    excluded || (total > 0 && total == skipped),
-                    source_id
-                ],
-            )?;
-            transaction.commit()?;
+            if !self.reconcile_catalogue_source(&root,path,&source_stamp,prior,excluded,avatar_npk,rules,cancel,&progress)? {return self.stats();}
         }
         if !cancel.load(Ordering::Relaxed) {
             let seen: HashSet<String> = files.iter().map(|path| label(path)).collect();
@@ -762,11 +1013,23 @@ impl CompactIndex {
                 }
             }
             transaction.execute("INSERT OR REPLACE INTO meta VALUES('scope',?)", [SCOPE])?;
+            for key in ["missing_npks","missing_source_ids","mismatched_npks","mismatched_source_ids"] {
+                transaction.execute("INSERT OR REPLACE INTO meta VALUES(?,'[]')",[key])?;
+            }
             transaction.commit()?;
+            self.source_cache.get_mut().clear();
         }
         self.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
         self.stats()
     }
+    fn training_items(&self,count:usize,official_only:bool)->Result<Vec<(i64,String,usize)>> {
+        let mut query=self.db.prepare("SELECT i.id,s.path,i.entry FROM imgs i JOIN sources s ON s.id=i.source WHERE i.state=0 ORDER BY ((i.id*1103515245+12345)&2147483647)")?;
+        let items=query.query_map([],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,usize>(2)?)))?
+            .filter(|row|match row {Ok((_,path,_))=>!official_only || is_official_npk(path),Err(_)=>true})
+            .take(count*3).collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(items)
+    }
+
     pub(crate) fn train(
         &mut self,
         model: &mut Siglip,
@@ -780,19 +1043,8 @@ impl CompactIndex {
             }
             return Ok(());
         }
-        let items = {
-            let mut q=self.db.prepare("SELECT i.id,s.path,i.entry FROM imgs i JOIN sources s ON s.id=i.source WHERE i.state=0 ORDER BY ((i.id*1103515245+12345)&2147483647) LIMIT ?")?;
-            let rows = q
-                .query_map([count * 3], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, usize>(2)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
+        let rules=self.saved_default_rules()?;
+        let items=self.training_items(count,rules.official_only)?;
         let mut samples = Vec::new();
         for (i, (_, path, entry)) in items.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
@@ -890,6 +1142,7 @@ impl CompactIndex {
             bail!("紧凑索引模型版本不一致");
         }
         let pq = self.pq.as_ref().ok_or_else(|| anyhow!("PQ码本尚未训练"))?;
+        let rules=self.saved_default_rules()?;
         let items = {
             let mut q=self.db.prepare("SELECT i.id,s.path,i.entry,i.frames,s.stamp,CASE WHEN (i.error LIKE '%IMG atlas format: 0x12%' OR i.error LIKE '%IMG atlas format: 0x13%' OR i.error LIKE '%IMG atlas format: 0x14%') THEN X'' ELSE i.views END FROM imgs i JOIN sources s ON i.source=s.id WHERE (i.state=0 OR (i.visual_done=0 AND i.frames>0)) AND (s.id % ?)=? ORDER BY s.id,i.entry")?;
             let rows = q
@@ -903,6 +1156,7 @@ impl CompactIndex {
                         r.get::<_, Vec<u8>>(5)?,
                     ))
                 })?
+                .filter(|row|match row {Ok((_,path,_,_,_,_))=>!rules.official_only || is_official_npk(path),Err(_)=>true})
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
@@ -1032,6 +1286,13 @@ impl CompactIndex {
                     } else {
                         crate::visual::encode_records(&scan.records)
                     };
+                    let identity=if (state==1 || !scan.records.is_empty()) && !self.db.query_row("SELECT EXISTS(SELECT 1 FROM img_identity WHERE img=?)",[id],|row|row.get::<_,bool>(0))? {
+                        if stamp(Path::new(&path))?!=source_stamp {bail!("来源在记录 IMG 身份前变化：{path}");}
+                        let item=archive.entries().get(entry).context("IMG 序号已变化")?;
+                        let digest=payload_digest(&mut fs::File::open(&path)?,item)?;
+                        if stamp(Path::new(&path))?!=source_stamp {bail!("来源在记录 IMG 身份期间变化：{path}");}
+                        Some((item.inner_path.clone(),item.size,digest))
+                    }else{None};
                     let transaction = self
                         .db
                         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1043,6 +1304,9 @@ impl CompactIndex {
                         transaction.execute("UPDATE imgs SET state=?,views=?,sampled=sampled+?,transparent=transparent+?,errors=?,error=? WHERE id=? AND visual_done=1 AND state=0",params![state,views,selection.sampled,selection.transparent,saved_errors.count(),error,id])?;
                     } else {
                         transaction.execute("UPDATE imgs SET state=?,views=?,sampled=sampled+?,transparent=transparent+?,errors=?,error=?,fprints=?,visual_done=1,decoded=?,vtransparent=? WHERE id=? AND visual_done=0",params![state,views,selection.sampled,selection.transparent,saved_errors.count(),error,records,scan.decoded,scan.transparent,id])?;
+                    }
+                    if let Some((name,bytes,digest))=identity {
+                        transaction.execute("INSERT OR IGNORE INTO img_identity VALUES(?,?,?,?)",params![id,name,bytes,digest])?;
                     }
                     transaction.commit()?;
                 }
@@ -1090,99 +1354,55 @@ impl CompactIndex {
         )
     }
     pub fn list_assets(&self, limit: usize) -> Result<Vec<Asset>> {
-        let items = {
-            let mut q=self.db.prepare("SELECT i.id,s.path,i.entry,i.views,i.frames,s.stamp FROM imgs i JOIN sources s ON s.id=i.source WHERE i.state=1 ORDER BY i.id LIMIT ?")?;
-            let rows = q
-                .query_map([limit.clamp(1, 300)], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, usize>(2)?,
-                        r.get::<_, Vec<u8>>(3)?,
-                        r.get::<_, usize>(4)?,
-                        r.get::<_, String>(5)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
-        let mut assets = Vec::new();
-        let mut archive: Option<(String, NpkArchive)> = None;
-        for (id, path, entry, bytes, frames, source_stamp) in items {
-            if stamp(Path::new(&path)).ok().as_deref() != Some(&source_stamp) {
-                continue;
+        if !self.source_bound()? { return Ok(Vec::new()); }
+        let mut query=self.db.prepare(&format!("SELECT i.id,i.source,s.path,s.stamp,i.entry,i.views FROM imgs i JOIN sources s ON s.id=i.source WHERE i.state=1 AND {AVAILABLE_IMG_SOURCE} ORDER BY i.id"))?;
+        let mut rows=query.query([])?;
+        let mut assets=Vec::new();
+        let mut stamps=HashMap::new();
+        while let Some(row)=rows.next()? {
+            let (id,source,path,expected,entry,views):(i64,i64,String,String,usize,Vec<u8>)=(row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?);
+            let Some(resolved)=self.resolve_img(id,source,&path,&expected,entry,&mut stamps)? else{continue;};
+            let Some(img)=resolved.read() else{continue;};
+            for view in views.chunks_exact(VIEW_BYTES) {
+                let frame=u32::from_le_bytes(view[..4].try_into()?);
+                let Ok(pixels)=img.decode_frame(frame) else{continue;};
+                assets.push(make_asset(id,&path,resolved.inner_path(),frame,img.frame_count(),&pixels)?);
+                break;
             }
-            let frame = u32::from_le_bytes(bytes[..4].try_into()?);
-            if archive.as_ref().is_none_or(|a| a.0 != path) {
-                archive = Some((path.clone(), NpkArchive::open(&path)?));
-            }
-            let archive = &archive.as_ref().unwrap().1;
-            if let Ok(img) = archive.read_img(&archive.entries()[entry]) {
-                if let Ok(pixels) = img.decode_frame(frame) {
-                    assets.push(make_asset(
-                        id,
-                        &path,
-                        &archive.entries()[entry].inner_path,
-                        frame,
-                        frames,
-                        &pixels,
-                    )?);
-                }
-            }
+            if assets.len()>=limit.clamp(1,300){break;}
         }
         Ok(assets)
     }
-    pub(crate) fn search(
+    fn recall_candidates(
         &self,
-        model: &mut Siglip,
-        request: SearchRequest,
-    ) -> Result<SearchResponse> {
-        if self.meta("scope")?.as_deref() != Some(SCOPE) {
-            bail!("排除范围已更新，请先完成目录清点");
-        }
-        let start = Instant::now();
-        if self.meta("model_version")?.as_deref() != Some(&model.fingerprint) {
-            bail!("当前模型与紧凑索引版本不同，需要重新建库");
-        }
-        if !request.color_weight.is_finite() {
-            bail!("颜色权重必须是有限数值");
-        }
-        if request.kind != "image" {
-            bail!("仅支持图片查询，文字搜索已移除");
-        }
-        let query_pixels =
-            Some(image::open(request.image_path.as_deref().context("缺少查询图片")?)?.to_rgba8());
-        let (query_vector, semantic_error) =
-            match model.image_features(query_pixels.as_ref().unwrap()) {
-                Ok(v) => (Some(v), None),
-                Err(error) => (None, Some(format!("{error:#}"))),
-            };
+        query_vector: Option<&[f32]>,
+        query_signature: Option<(u64, u32, [u8; 16])>,
+    ) -> Result<(CandidateHeap, CandidateHeap, CandidateHeap)> {
         let pq = self.pq.as_ref().context("紧凑索引尚未完成训练")?;
         let table = query_vector
             .as_ref()
             .map(|v| pq.distance_table(v))
             .transpose()?;
         let norm_table = pq.squared_norm_table()?;
-        let query_signature = query_pixels
-            .as_ref()
-            .map(crate::visual::fingerprint)
-            .transpose()?;
         let query_fingerprint = query_signature.map(|(hash, color, _)| (hash, color));
         let mut semantic = BinaryHeap::new();
         let mut visual = BinaryHeap::new();
         let mut exact_candidates = BinaryHeap::new();
+        let mut stamps = HashMap::new();
         let mut q = self
             .db
-            .prepare("SELECT id,views,fprints FROM imgs WHERE state=1 OR length(fprints)>0")?;
+            .prepare(&format!("SELECT i.id,i.views,i.fprints,i.source,s.path,s.stamp,i.entry FROM imgs i JOIN sources s ON s.id=i.source WHERE (i.state=1 OR length(i.fprints)>0) AND {AVAILABLE_IMG_SOURCE}"))?;
         let mut rows = q.query([])?;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
+            let source:i64=row.get(3)?;let path:String=row.get(4)?;let expected:String=row.get(5)?;let entry:usize=row.get(6)?;
             let bytes: Vec<u8> = row.get(1)?;
             if !bytes.len().is_multiple_of(VIEW_BYTES) {
                 bail!("损坏的紧凑view记录：{id}");
             }
             let mut best: Option<Ranked> = None;
             let mut best_visual: Option<Ranked> = None;
+            let mut exact_match: Option<Ranked> = None;
             for view in bytes.chunks_exact(VIEW_BYTES) {
                 let frame = u32::from_le_bytes(view[..4].try_into()?);
                 if let Some(table) = &table {
@@ -1229,17 +1449,14 @@ impl CompactIndex {
                     }
                 }
                 if let Some(frame) = exact_frame {
-                    keep_best(
-                        &mut exact_candidates,
-                        Ranked {
-                            score: 2.,
-                            id,
-                            frame,
-                        },
-                        128,
-                    );
+                    exact_match=Some(Ranked{score:2.,id,frame});
                 }
             }
+            let worth_checking=best.as_ref().is_some_and(|value|could_keep(&semantic,value,64))
+                || best_visual.as_ref().is_some_and(|value|could_keep(&visual,value,32))
+                || exact_match.as_ref().is_some_and(|value|could_keep(&exact_candidates,value,128));
+            if !worth_checking || self.resolve_img(id,source,&path,&expected,entry,&mut stamps)?.is_none(){continue;}
+            if let Some(value)=exact_match{keep_best(&mut exact_candidates,value,128);}
             if let Some(value) = best {
                 keep_best(&mut semantic, value, 64);
             }
@@ -1247,6 +1464,49 @@ impl CompactIndex {
                 keep_best(&mut visual, value, 32);
             }
         }
+        Ok((semantic, visual, exact_candidates))
+    }
+    pub(crate) fn search(
+        &self,
+        model: &mut Siglip,
+        request: SearchRequest,
+    ) -> Result<SearchResponse> {
+        let version=model.fingerprint.clone();
+        self.search_with_features(&version,|pixels|model.image_features(pixels),request)
+    }
+    fn search_with_features(
+        &self,
+        model_version:&str,
+        mut features:impl FnMut(&RgbaImage)->Result<Vec<f32>>,
+        request:SearchRequest,
+    )->Result<SearchResponse> {
+        if !self.source_bound()? { bail!("请先绑定素材来源，再使用现成索引检索"); }
+        if self.meta("scope")?.as_deref() != Some(SCOPE) {
+            bail!("排除范围已更新，请先完成目录清点");
+        }
+        let start = Instant::now();
+        if self.meta("model_version")?.as_deref() != Some(model_version) {
+            bail!("当前模型与紧凑索引版本不同，需要重新建库");
+        }
+        if !request.color_weight.is_finite() {
+            bail!("颜色权重必须是有限数值");
+        }
+        if request.kind != "image" {
+            bail!("仅支持图片查询，文字搜索已移除");
+        }
+        let query_pixels =
+            Some(image::open(request.image_path.as_deref().context("缺少查询图片")?)?.to_rgba8());
+        let (query_vector, semantic_error) =
+            match features(query_pixels.as_ref().unwrap()) {
+                Ok(v) => (Some(v), None),
+                Err(error) => (None, Some(format!("{error:#}"))),
+            };
+        let query_signature = query_pixels
+            .as_ref()
+            .map(crate::visual::fingerprint)
+            .transpose()?;
+        let query_fingerprint = query_signature.map(|(hash, color, _)| (hash, color));
+        let (semantic, visual, exact_candidates) = self.recall_candidates(query_vector.as_deref(), query_signature)?;
         if let Some(query) = &query_pixels {
             let mut matches = exact_candidates
                 .into_iter()
@@ -1255,22 +1515,17 @@ impl CompactIndex {
             matches.sort_by(|a, b| b.cmp(a));
             let mut hits = Vec::new();
             for candidate in matches {
-                let (path,entry,frames,source_stamp):(String,usize,usize,String)=self.db.query_row("SELECT s.path,i.entry,i.frames,s.stamp FROM imgs i JOIN sources s ON s.id=i.source WHERE i.id=?",[candidate.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
-                if stamp(Path::new(&path)).ok().as_deref() != Some(&source_stamp) {
-                    continue;
-                }
-                let archive = NpkArchive::open(&path)?;
-                let pixels = archive
-                    .read_img(&archive.entries()[entry])?
-                    .decode_frame(candidate.frame)?;
+                let Some(resolved)=self.resolve_candidate(candidate.id,&mut HashMap::new())? else{continue;};
+                let Some(img)=resolved.read() else{continue;};
+                let Ok(pixels)=img.decode_frame(candidate.frame) else{continue;};
                 if same_visible_pixels(query, &pixels) {
                     hits.push(SearchHit {
                         asset: make_asset(
                             candidate.id,
-                            &path,
-                            &archive.entries()[entry].inner_path,
+                            &resolved.path,
+                            resolved.inner_path(),
                             candidate.frame,
-                            frames,
+                            img.frame_count(),
                             &pixels,
                         )?,
                         score: 1.,
@@ -1307,17 +1562,9 @@ impl CompactIndex {
         let mut stale = 0;
         let mut no_semantic_frame = 0;
         for (candidate_index, candidate) in selected.iter().enumerate() {
-            let info:Option<(String,usize,usize,String)>=self.db.query_row("SELECT s.path,i.entry,i.frames,s.stamp FROM imgs i JOIN sources s ON s.id=i.source WHERE i.id=?",[candidate.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-            let Some((path, entry, frames, source_stamp)) = info else {
-                continue;
-            };
-            if stamp(Path::new(&path)).ok().as_deref() != Some(&source_stamp) {
-                stale += 1;
-                continue;
-            }
-            let archive = NpkArchive::open(&path)?;
-            let img = archive.read_img(&archive.entries()[entry])?;
-            let initial_pixels = img.decode_frame(candidate.frame)?;
+            let Some(resolved)=self.resolve_candidate(candidate.id,&mut HashMap::new())? else{stale+=1;continue;};
+            let Some(img)=resolved.read() else{stale+=1;continue;};
+            let Ok(initial_pixels)=img.decode_frame(candidate.frame) else{stale+=1;continue;};
             // Only finalists are expanded. No per-frame descriptors persist.
             let expand = query_fingerprint.is_some()
                 && candidate_index < 12
@@ -1342,7 +1589,7 @@ impl CompactIndex {
                 (candidate.frame, initial_pixels),
                 expanded,
                 query_pixels.as_ref().zip(query_fingerprint),
-                |pixels| model.image_features(pixels),
+                |pixels| features(pixels),
             )?
             else {
                 no_semantic_frame += 1;
@@ -1363,10 +1610,10 @@ impl CompactIndex {
                 + request.color_weight.clamp(0., 1.) * color_score.unwrap_or(0.);
             let asset = make_asset(
                 candidate.id,
-                &path,
-                &archive.entries()[entry].inner_path,
+                &resolved.path,
+                resolved.inner_path(),
                 frame,
-                frames,
+                img.frame_count(),
                 &pixels,
             )?;
             exact.push((
@@ -1392,7 +1639,7 @@ impl CompactIndex {
             message: format!(
                 "IMG代表外观语义召回，候选IMG内帧精查受12秒预算约束，未必穷尽全部帧；原始帧按需读取。分数为相似度。{}{}",
                 if stale > 0 {
-                    format!("已排除{stale}个来源已变化的候选。请重新清点来源。")
+                    format!("已跳过{stale}个不兼容或不可用的 IMG 候选。")
                 } else {
                     String::new()
                 },
@@ -1405,6 +1652,8 @@ impl CompactIndex {
         })
     }
 }
+
+type CandidateHeap = BinaryHeap<std::cmp::Reverse<Ranked>>;
 
 #[derive(Clone, Debug)]
 struct Ranked {
@@ -1438,6 +1687,9 @@ fn keep_best(heap: &mut BinaryHeap<std::cmp::Reverse<Ranked>>, candidate: Ranked
     if heap.len() > limit {
         heap.pop();
     }
+}
+fn could_keep(heap:&CandidateHeap,candidate:&Ranked,limit:usize)->bool {
+    heap.len()<limit || heap.peek().is_some_and(|minimum|candidate>&minimum.0)
 }
 fn color_similarity(a: u32, b: u32) -> f32 {
     1. - (0..3)
@@ -1756,6 +2008,7 @@ mod tests {
             ("training_samples", "4096".to_owned()),
             ("scope", SCOPE.to_owned()),
             ("root", "synthetic-source".to_owned()),
+            ("default_exclusion_rules",r#"{"officialOnly":false,"playerAvatar":true,"playerWeapon":true}"#.to_owned()),
         ] {
             index
                 .db
@@ -1901,6 +2154,431 @@ mod tests {
     }
 
     #[test]
+    fn official_preview_and_training_exclude_nonofficial_payload_without_double_counting() {
+        let task=tempfile::tempdir().unwrap();let root=task.path().join("materials");fs::create_dir(&root).unwrap();
+        compatibility_npk(&root.join("sprite.NPK"),&[("sprite/one.img",compatibility_img(&[[1,2,3,255]]))]);
+        compatibility_npk(&root.join("SPRITE_EFFECT.npk"),&[("sprite/two.img",compatibility_img(&[[4,5,6,255]]))]);
+        compatibility_npk(&root.join("%patch.NPK"),&[("sprite/character/mage/equipment/avatar/cap/a.img",b"invalid avatar payload".to_vec()),("sprite/character/mage/equipment/weapon/staff/a.img",b"invalid weapon payload".to_vec())]);
+        let preview=crate::exclusions::preview_npk_exclusions(&root).unwrap();
+        assert_eq!((preview.total_npk,preview.default_excluded_npk,preview.default_excluded_img),(3,1,2));
+        let patch=preview.items.iter().find(|item|!item.official_npk).unwrap();assert_eq!(patch.img_total,2);assert_eq!(patch.default_excluded_img,2);
+        assert_eq!((patch.avatar_excluded_img,patch.weapon_excluded_img),(1,1));assert!(patch.error.is_none());assert!(patch.default_reasons.iter().any(|reason|reason=="非官方NPK"));
+        assert_eq!(serde_json::to_value(patch).unwrap()["officialNpk"],false);
+        let mut index=CompactIndex::open(&task.path().join("index")).unwrap();let stats=index.catalogue(&root,&AtomicBool::new(false),|_|{}).unwrap();
+        assert_eq!((stats.npk_total,stats.npk_excluded,stats.img_total,stats.img_excluded,stats.img_failed),(3,1,2,2,0));
+        let vector=vec![1.0;768];let pq=ProductQuantizer::train(&[vector.clone()],CODE_SIZE,1).unwrap();index.db.execute("INSERT INTO meta VALUES('pq_json',?)",[serde_json::to_string(&pq).unwrap()]).unwrap();index.db.execute("INSERT INTO meta VALUES('model_version','official-model')",[]).unwrap();index.pq=Some(pq);
+        let mut calls=0;index.build_with_features(("official-model",|_|{calls+=1;Ok(vector.clone())}),0,1,None,&AtomicBool::new(false),|_|{}).unwrap();assert_eq!(calls,2,"only the two official IMG reach model inference");
+    }
+
+    #[test]
+    fn legacy_rules_missing_official_flag_exclude_existing_patch_even_when_rules_compare_equal() {
+        let task=tempfile::tempdir().unwrap();let root=task.path().join("materials");fs::create_dir(&root).unwrap();
+        for name in ["sprite.NPK","%patch.NPK"]{compatibility_npk(&root.join(name),&[("sprite/one.img",compatibility_img(&[[1,2,3,255]]))]);}
+        let mut index=CompactIndex::open(&task.path().join("index")).unwrap();
+        index.catalogue_with_options(&root,&[],&DefaultExclusionRules{official_only:false,player_avatar:false,player_weapon:false},&AtomicBool::new(false),|_|{}).unwrap();
+        index.db.execute("UPDATE imgs SET state=1,views=X'0102'",[]).unwrap();
+        index.db.execute("UPDATE meta SET value=? WHERE key='default_exclusion_rules'",[r#"{"playerAvatar":false,"playerWeapon":false}"#]).unwrap();
+        let enabled=DefaultExclusionRules{official_only:true,player_avatar:false,player_weapon:false};assert_eq!(index.saved_default_rules().unwrap(),enabled);
+        let stats=index.catalogue_with_options(&root,&[],&enabled,&AtomicBool::new(true),|_|{}).unwrap();assert_eq!((stats.img_total,stats.npk_excluded),(1,1));
+        assert_eq!(index.db.query_row("SELECT COUNT(*) FROM imgs i JOIN sources s ON s.id=i.source WHERE s.path LIKE '%patch.NPK'",[],|row|row.get::<_,u64>(0)).unwrap(),0);
+    }
+
+    #[test]
+    fn official_training_samples_are_filtered_before_candidate_limit() {
+        let task=tempfile::tempdir().unwrap();let index=CompactIndex::open(task.path()).unwrap();
+        index.db.execute("INSERT INTO sources(id,path,stamp,catalogued) VALUES(1,'E:/materials/%patch.NPK','old',1),(2,'E:/materials/sprite.NPK','old',1)",[]).unwrap();
+        for entry in 0..64{index.db.execute("INSERT INTO imgs(source,entry,frames,version) VALUES(1,?,1,2)",[entry]).unwrap();}
+        for entry in 0..3{index.db.execute("INSERT INTO imgs(source,entry,frames,version) VALUES(2,?,1,2)",[entry]).unwrap();}
+        let candidates=index.training_items(1,true).unwrap();assert_eq!(candidates.len(),3);assert!(candidates.iter().all(|(_,path,_)|is_official_npk(path)));
+        assert_eq!(index.training_items(1,false).unwrap().len(),3);
+    }
+
+    #[test]
+    fn official_only_build_does_not_infer_old_nonofficial_pending_rows_without_recatalogue() {
+        let task=tempfile::tempdir().unwrap();let root=task.path().join("materials");fs::create_dir(&root).unwrap();
+        for name in ["sprite.NPK","%patch.NPK"]{compatibility_npk(&root.join(name),&[("sprite/one.img",compatibility_img(&[[1,2,3,255]]))]);}
+        let mut index=CompactIndex::open(&task.path().join("index")).unwrap();index.catalogue_with_options(&root,&[],&DefaultExclusionRules{official_only:false,..Default::default()},&AtomicBool::new(false),|_|{}).unwrap();
+        index.db.execute("UPDATE meta SET value=? WHERE key='default_exclusion_rules'",[serde_json::to_string(&DefaultExclusionRules::default()).unwrap()]).unwrap();
+        let vector=vec![1.0;768];let pq=ProductQuantizer::train(&[vector.clone()],CODE_SIZE,1).unwrap();index.db.execute("INSERT INTO meta VALUES('pq_json',?)",[serde_json::to_string(&pq).unwrap()]).unwrap();index.db.execute("INSERT INTO meta VALUES('model_version','official-model')",[]).unwrap();index.pq=Some(pq);
+        let mut calls=0;index.build_with_features(("official-model",|_|{calls+=1;Ok(vector.clone())}),0,1,Some(1),&AtomicBool::new(false),|_|{}).unwrap();assert_eq!(calls,1,"nonofficial pending rows must not consume the official max_items quota");
+    }
+
+    #[test]
+    fn official_only_switch_excludes_old_patch_rows_when_cancelled_and_can_restore_them() {
+        let task=tempfile::tempdir().unwrap();let root=task.path().join("materials");fs::create_dir(&root).unwrap();
+        for name in ["sprite.NPK","SpRiTe_EfFeCt.NpK","%sprite_patch.NPK"] {
+            compatibility_npk(&root.join(name),&[("sprite/one.img",compatibility_img(&[[1,2,3,255]]))]);
+        }
+        let disabled:DefaultExclusionRules=serde_json::from_value(serde_json::json!({"officialOnly":false,"playerAvatar":false,"playerWeapon":false})).unwrap();
+        let enabled:DefaultExclusionRules=serde_json::from_value(serde_json::json!({"officialOnly":true,"playerAvatar":false,"playerWeapon":false})).unwrap();
+        let mut index=CompactIndex::open(&task.path().join("index")).unwrap();index.catalogue_with_options(&root,&[],&disabled,&AtomicBool::new(false),|_|{}).unwrap();
+        index.db.execute("UPDATE imgs SET state=1,views=X'01020304',fprints=X'05060708',sampled=19",[]).unwrap();
+        let official_ids={let mut query=index.db.prepare("SELECT i.id FROM imgs i JOIN sources s ON s.id=i.source WHERE s.path NOT LIKE '%patch.NPK'").unwrap();let rows=query.query_map([],|row|row.get::<_,i64>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();rows};
+        let kept=official_ids.iter().map(|id|incremental_img_snapshot(&index.db,*id)).collect::<Vec<_>>();
+        let stats=index.catalogue_with_options(&root,&[],&enabled,&AtomicBool::new(true),|_|{}).unwrap();
+        assert_eq!((stats.npk_total,stats.npk_excluded,stats.img_total,stats.img_excluded),(3,1,2,1));
+        for (id,before) in official_ids.iter().zip(&kept){assert_eq!(incremental_img_snapshot(&index.db,*id),*before);}
+        index.catalogue_with_options(&root,&[],&disabled,&AtomicBool::new(true),|_|{}).unwrap();
+        let stats=index.catalogue(&root,&AtomicBool::new(false),|_|{}).unwrap();assert_eq!(stats.img_total,3);
+        assert_eq!(index.db.query_row("SELECT COUNT(*) FROM imgs WHERE state=0",[],|row|row.get::<_,u64>(0)).unwrap(),1);
+        for (id,before) in official_ids.iter().zip(&kept){assert_eq!(incremental_img_snapshot(&index.db,*id),*before);}
+    }
+
+    #[test]
+    fn incremental_catalogue_keeps_unchanged_img_and_builds_only_added_and_changed() {
+        let task=tempfile::tempdir().unwrap();let root=task.path().join("materials");fs::create_dir(&root).unwrap();
+        let source=root.join("sprite.npk");let keep=compatibility_img(&[[10,20,30,255]]);
+        compatibility_npk(&source,&[("sprite/keep.img",keep.clone()),("sprite/changed.img",compatibility_img(&[[40,50,60,255]])),("sprite/deleted.img",compatibility_img(&[[70,80,90,255]]))]);
+        let mut index=CompactIndex::open(&task.path().join("index")).unwrap();index.catalogue(&root,&AtomicBool::new(false),|_|{}).unwrap();
+        let vector=vec![1.0;768];let pq=ProductQuantizer::train(&[vector.clone()],CODE_SIZE,1).unwrap();let pq_json=serde_json::to_string(&pq).unwrap();
+        index.db.execute("INSERT INTO meta VALUES('pq_json',?)",[&pq_json]).unwrap();index.db.execute("INSERT INTO meta VALUES('model_version','incremental-model')",[]).unwrap();index.pq=Some(pq);
+        index.build_with_features(("incremental-model",|_|Ok(vector.clone())),0,1,None,&AtomicBool::new(false),|_|{}).unwrap();
+        index.db.execute("UPDATE imgs SET errors=7,error='preserve original warning' WHERE entry=0",[]).unwrap();
+        let (keep_id,source_id):(i64,i64)=index.db.query_row("SELECT id,source FROM imgs WHERE entry=0",[],|row|Ok((row.get(0)?,row.get(1)?))).unwrap();
+        let deleted_id:i64=index.db.query_row("SELECT id FROM imgs WHERE entry=2",[],|row|row.get(0)).unwrap();
+        let kept=incremental_img_snapshot(&index.db,keep_id);let identity:Vec<u8>=index.db.query_row("SELECT sha256 FROM img_identity WHERE img=?",[keep_id],|row|row.get(0)).unwrap();
+        compatibility_npk(&source,&[("sprite/added.img",compatibility_img(&[[100,110,120,255]])),("sprite/changed.img",compatibility_img(&[[130,140,150,255]])),("sprite/keep.img",keep)]);
+        index.catalogue(&root,&AtomicBool::new(false),|_|{}).unwrap();
+        assert_eq!(incremental_img_snapshot(&index.db,keep_id),kept,"unchanged IMG id and all feature/error fields must be preserved");
+        assert_eq!(index.db.query_row("SELECT entry FROM imgs WHERE id=?",[keep_id],|row|row.get::<_,usize>(0)).unwrap(),2);
+        assert_eq!(index.db.query_row("SELECT source FROM imgs WHERE id=?",[keep_id],|row|row.get::<_,i64>(0)).unwrap(),source_id);
+        assert_eq!(index.db.query_row("SELECT sha256 FROM img_identity WHERE img=?",[keep_id],|row|row.get::<_,Vec<u8>>(0)).unwrap(),identity);
+        assert_eq!(index.db.query_row("SELECT COUNT(*) FROM imgs WHERE id=?",[deleted_id],|row|row.get::<_,u64>(0)).unwrap(),0);
+        assert_eq!(index.db.query_row("SELECT COUNT(*) FROM imgs WHERE state=0",[],|row|row.get::<_,u64>(0)).unwrap(),2);
+        assert_eq!(index.db.query_row("SELECT COUNT(*) FROM img_identity",[],|row|row.get::<_,u64>(0)).unwrap(),3,"new pending IMG identities must already be saved");
+        let pending_before={let mut query=index.db.prepare("SELECT id FROM imgs WHERE state=0 ORDER BY id").unwrap();let ids=query.query_map([],|row|row.get::<_,i64>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();ids};
+        let mut tail=fs::read(&source).unwrap();tail.push(0);fs::write(&source,tail).unwrap();
+        index.catalogue(&root,&AtomicBool::new(false),|_|{}).unwrap();
+        let pending_after={let mut query=index.db.prepare("SELECT id FROM imgs WHERE state=0 ORDER BY id").unwrap();let ids=query.query_map([],|row|row.get::<_,i64>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();ids};
+        assert_eq!(pending_before,pending_after,"pending IMG with unchanged identity must survive another NPK update");
+        let mut calls=0;
+        index.build_with_features(("incremental-model",|_|{calls+=1;Ok(vector.clone())}),0,1,None,&AtomicBool::new(false),|_|{}).unwrap();
+        assert_eq!(calls,2,"only the added and changed IMG need new model features");
+        assert_eq!(index.meta("pq_json").unwrap().as_deref(),Some(pq_json.as_str()));
+        index.catalogue(&root,&AtomicBool::new(false),|_|{}).unwrap();
+        index.build_with_features(("incremental-model",|_|panic!("repeat incremental update must do no feature extraction")),0,1,None,&AtomicBool::new(false),|_|{}).unwrap();
+        assert_eq!(incremental_img_snapshot(&index.db,keep_id),kept);
+    }
+
+    fn incremental_img_snapshot(db:&Connection,id:i64)->Vec<rusqlite::types::Value> {
+        db.query_row("SELECT id,source,frames,version,state,views,sampled,transparent,errors,error,fprints,visual_done,decoded,vtransparent FROM imgs WHERE id=?",[id],|row|(0..14).map(|column|row.get(column)).collect()).unwrap()
+    }
+
+    #[test]
+    fn cancelled_or_changed_during_incremental_scan_rolls_back_the_entire_package() {
+        let (task,mut index,_query,_vector)=changed_img_fixture();let root=task.path().join("materials");let source=root.join("sprite.npk");
+        index.db.execute("INSERT INTO sources(id,path,stamp,catalogued) VALUES(999,?,'old',1)",[label(&root.join("removed.npk"))]).unwrap();
+        let before=(1..=3).map(|id|incremental_img_snapshot(&index.db,id)).collect::<Vec<_>>();
+        let source_stamp:String=index.db.query_row("SELECT stamp FROM sources WHERE id=1",[],|row|row.get(0)).unwrap();
+        let warnings=index.meta("mismatched_source_ids").unwrap();
+        let cancel=AtomicBool::new(false);
+        index.catalogue(&root,&cancel,|progress|{if progress.current.contains(" :: ") && progress.processed==1{cancel.store(true,Ordering::Relaxed);}}).unwrap();
+        assert_eq!((1..=3).map(|id|incremental_img_snapshot(&index.db,id)).collect::<Vec<_>>(),before);
+        assert_eq!(index.db.query_row("SELECT stamp FROM sources WHERE id=1",[],|row|row.get::<_,String>(0)).unwrap(),source_stamp);
+        assert_eq!(index.db.query_row("SELECT COUNT(*) FROM imgs WHERE entry<0",[],|row|row.get::<_,u64>(0)).unwrap(),0);
+        assert_eq!(index.db.query_row("SELECT COUNT(*) FROM sources WHERE id=999",[],|row|row.get::<_,u64>(0)).unwrap(),1,"cancelled scan cannot prune an unconfirmed missing source");
+        assert_eq!(index.meta("mismatched_source_ids").unwrap(),warnings);
+        let changed=std::cell::Cell::new(false);
+        let result=index.catalogue(&root,&AtomicBool::new(false),|progress|{if progress.current.contains(" :: ") && progress.processed==1 && !changed.replace(true){let mut bytes=fs::read(&source).unwrap();bytes.push(0);fs::write(&source,bytes).unwrap();}});
+        assert!(result.is_err());
+        assert_eq!((1..=3).map(|id|incremental_img_snapshot(&index.db,id)).collect::<Vec<_>>(),before);
+        assert_eq!(index.db.query_row("SELECT stamp FROM sources WHERE id=1",[],|row|row.get::<_,String>(0)).unwrap(),source_stamp);
+        assert_eq!(index.db.query_row("SELECT COUNT(*) FROM img_identity",[],|row|row.get::<_,u64>(0)).unwrap(),3);
+        index.catalogue(&root,&AtomicBool::new(false),|_|{}).unwrap();
+        assert_eq!(index.db.query_row("SELECT COUNT(*) FROM sources WHERE id=999",[],|row|row.get::<_,u64>(0)).unwrap(),0);
+        for key in ["missing_npks","missing_source_ids","mismatched_npks","mismatched_source_ids"]{assert_eq!(index.meta(key).unwrap().as_deref(),Some("[]"));}
+    }
+
+    #[test]
+    fn reordered_changed_package_rule_exclusion_uses_saved_img_name_even_when_cancelled() {
+        let task=tempfile::tempdir().unwrap();let root=task.path().join("materials");fs::create_dir(&root).unwrap();let source=root.join("sprite.npk");
+        let keep=compatibility_img(&[[1,2,3,255]]);let weapon=compatibility_img(&[[4,5,6,255]]);
+        let keep_name="sprite/character/swordman/effect/keep.img";let weapon_name="sprite/character/swordman/equipment/weapon/sswd/weapon.img";
+        compatibility_npk(&source,&[(keep_name,keep.clone()),(weapon_name,weapon.clone())]);
+        let mut index=CompactIndex::open(&task.path().join("index")).unwrap();
+        index.catalogue_with_options(&root,&[],&DefaultExclusionRules{official_only:false,player_avatar:false,player_weapon:false},&AtomicBool::new(false),|_|{}).unwrap();
+        index.db.execute("UPDATE imgs SET state=1,views=X'0102',fprints=X'0304',visual_done=1,sampled=17",[]).unwrap();
+        let before=incremental_img_snapshot(&index.db,1);
+        compatibility_npk(&source,&[(weapon_name,weapon),(keep_name,keep)]);
+        index.catalogue_with_options(&root,&[],&DefaultExclusionRules::default(),&AtomicBool::new(true),|_|{}).unwrap();
+        assert_eq!(incremental_img_snapshot(&index.db,1),before,"current weapon ordinal must not delete the old retained effect IMG");
+        assert_eq!(index.db.query_row("SELECT COUNT(*) FROM imgs WHERE id=2",[],|row|row.get::<_,u64>(0)).unwrap(),0);
+        index.catalogue(&root,&AtomicBool::new(false),|_|{}).unwrap();
+        assert_eq!(incremental_img_snapshot(&index.db,1),before);
+        assert_eq!(index.db.query_row("SELECT entry FROM imgs WHERE id=1",[],|row|row.get::<_,usize>(0)).unwrap(),1);
+    }
+
+    #[test]
+    fn resuming_incomplete_unchanged_package_does_not_reuse_one_duplicate_img_twice() {
+        let task=tempfile::tempdir().unwrap();let root=task.path().join("materials");fs::create_dir(&root).unwrap();let source=root.join("sprite.npk");
+        let payload=compatibility_img(&[[1,2,3,255]]);compatibility_npk(&source,&[("sprite/duplicate.img",payload.clone()),("sprite/duplicate.img",payload)]);
+        let mut index=CompactIndex::open(&task.path().join("index")).unwrap();index.catalogue(&root,&AtomicBool::new(false),|_|{}).unwrap();
+        index.db.execute("DELETE FROM imgs WHERE entry=0",[]).unwrap();index.db.execute("UPDATE sources SET catalogued=0",[]).unwrap();
+        let kept:i64=index.db.query_row("SELECT id FROM imgs WHERE entry=1",[],|row|row.get(0)).unwrap();
+        index.catalogue(&root,&AtomicBool::new(false),|_|{}).unwrap();
+        assert_eq!(index.db.query_row("SELECT COUNT(*) FROM imgs",[],|row|row.get::<_,u64>(0)).unwrap(),2,"every current duplicate entry needs its own IMG row");
+        assert_eq!(index.db.query_row("SELECT id FROM imgs WHERE entry=1",[],|row|row.get::<_,i64>(0)).unwrap(),kept);
+    }
+
+    #[test]
+    fn restored_unchanged_source_clears_its_missing_filter_before_later_package_is_cancelled() {
+        let task=tempfile::tempdir().unwrap();let root=task.path().join("materials");fs::create_dir(&root).unwrap();
+        let a=root.join("sprite_a.npk");let b=root.join("sprite_b.npk");
+        for path in [&a,&b]{compatibility_npk(path,&[("sprite/one.img",compatibility_img(&[[1,2,3,255]]))]);}
+        let mut index=CompactIndex::open(&task.path().join("index")).unwrap();index.catalogue(&root,&AtomicBool::new(false),|_|{}).unwrap();
+        index.db.execute("UPDATE imgs SET state=1,views=?",[vec![0u8;80]]).unwrap();
+        let hidden=task.path().join("hidden.npk");fs::rename(&a,&hidden).unwrap();index.bind_root(&root).unwrap();fs::rename(&hidden,&a).unwrap();
+        assert_eq!(index.missing_npks().unwrap(),vec!["sprite_a.npk"]);
+        let mut bytes=fs::read(&b).unwrap();bytes.push(0);fs::write(&b,bytes).unwrap();
+        let cancel=AtomicBool::new(false);index.catalogue(&root,&cancel,|progress|{if progress.current.ends_with("sprite_b.npk"){cancel.store(true,Ordering::Relaxed);}}).unwrap();
+        assert!(cancel.load(Ordering::Relaxed));assert!(index.missing_npks().unwrap().is_empty());
+        assert_eq!(index.meta("missing_source_ids").unwrap().as_deref(),Some("[]"));
+        assert!(index.list_assets(1).unwrap()[0].path.ends_with("sprite_a.npk"));
+    }
+
+    #[test]
+    fn cancelled_rule_change_excludes_saved_identity_even_when_current_package_is_unreadable() {
+        let task=tempfile::tempdir().unwrap();let root=task.path().join("materials");fs::create_dir(&root).unwrap();let source=root.join("sprite.npk");
+        compatibility_npk(&source,&[("sprite/character/swordman/effect/keep.img",compatibility_img(&[[1,2,3,255]])),("sprite/character/swordman/equipment/weapon/sswd/a.img",compatibility_img(&[[4,5,6,255]]))]);
+        let mut index=CompactIndex::open(&task.path().join("index")).unwrap();index.catalogue_with_options(&root,&[],&DefaultExclusionRules{official_only:false,player_avatar:false,player_weapon:false},&AtomicBool::new(false),|_|{}).unwrap();
+        index.db.execute("UPDATE imgs SET state=1,views=X'0102',fprints=X'0304'",[]).unwrap();let keep=incremental_img_snapshot(&index.db,1);
+        fs::write(&source,b"unreadable current package").unwrap();
+        index.catalogue_with_options(&root,&[],&DefaultExclusionRules::default(),&AtomicBool::new(true),|_|{}).unwrap();
+        assert_eq!(incremental_img_snapshot(&index.db,1),keep);
+        assert_eq!(index.db.query_row("SELECT COUNT(*) FROM imgs WHERE id=2",[],|row|row.get::<_,u64>(0)).unwrap(),0);
+    }
+
+    #[test]
+    fn changed_package_without_old_img_identity_recomputes_only_that_img() {
+        let (task,mut index,_query,_vector)=changed_img_fixture();
+        index.db.execute("DELETE FROM img_identity WHERE img=1",[]).unwrap();
+        index.catalogue(&task.path().join("materials"),&AtomicBool::new(false),|_|{}).unwrap();
+        assert_eq!(index.db.query_row("SELECT COUNT(*) FROM imgs WHERE id=1",[],|row|row.get::<_,u64>(0)).unwrap(),0,"no identity means no evidence to reuse old features");
+        assert_eq!(index.db.query_row("SELECT COUNT(*) FROM imgs WHERE state=0",[],|row|row.get::<_,u64>(0)).unwrap(),2);
+    }
+
+    #[test]
+    fn changed_img_payload_is_only_hashed_when_it_can_improve_a_candidate_heap() {
+        use sha2::{Digest,Sha256};
+        let (task,index,pixels,vector)=index_with_many_unusable_sources(false);
+        let present=task.path().join("materials/z-present.npk");let archive=NpkArchive::open(&present).unwrap();let entry=&archive.entries()[0];
+        let raw=fs::read(&present).unwrap();let digest=Sha256::digest(&raw[entry.offset as usize..(entry.offset+entry.size) as usize]).to_vec();
+        for id in 1..=130i64 {
+            let path=task.path().join(format!("materials/a-missing-{id:03}.npk"));fs::copy(&present,path).unwrap();
+            index.db.execute("INSERT INTO img_identity VALUES(?,?,?,?)",params![id,entry.inner_path,entry.size,digest]).unwrap();
+        }
+        let (semantic,visual,exact)=index.recall_candidates(Some(&vector),Some(crate::visual::fingerprint(&pixels).unwrap())).unwrap();
+        assert_eq!((semantic.len(),visual.len(),exact.len()),(64,32,128));
+        let cache=index.source_cache.borrow();assert_eq!(cache.len(),128,"late equal-score IMG must not trigger package reads or payload hashing");
+        assert!(!cache.contains_key(&129));assert!(!cache.contains_key(&130));assert!(!cache.contains_key(&131));
+    }
+
+    #[test]
+    fn identity_capture_only_accepts_reference_stamp_and_preserves_features_and_source() {
+        let task=tempfile::tempdir().unwrap();let root=task.path().join("materials");fs::create_dir(&root).unwrap();
+        let source=root.join("sprite.npk");compatibility_npk(&source,&[("sprite/one.img",compatibility_img(&[[1,2,3,255]])),("sprite/two.img",compatibility_img(&[[4,5,6,255]]))]);
+        let mut index=CompactIndex::open(&task.path().join("index")).unwrap();index.catalogue(&root,&AtomicBool::new(false),|_|{}).unwrap();
+        index.db.execute("DELETE FROM img_identity",[]).unwrap();
+        index.db.execute("UPDATE imgs SET state=1,views=X'01020304',fprints=X'05060708'",[]).unwrap();
+        index.db.execute("INSERT INTO meta VALUES('model_version','keep-model')",[]).unwrap();
+        index.db.execute("INSERT INTO meta VALUES('pq_json','keep-codebook')",[]).unwrap();
+        let original=fs::read(&source).unwrap();let source_stamp=stamp(&source).unwrap();
+        let first=index.capture_img_identities(&AtomicBool::new(false),|_|{}).unwrap();
+        assert_eq!((first.imgs_total,first.imgs_eligible,first.imgs_added,first.imgs_failed),(2,2,2,0));
+        assert_eq!(fs::read(&source).unwrap(),original);assert_eq!(stamp(&source).unwrap(),source_stamp);
+        assert_eq!(index.db.query_row("SELECT COUNT(*) FROM imgs WHERE views=X'01020304' AND fprints=X'05060708'",[],|row|row.get::<_,u64>(0)).unwrap(),2);
+        assert_eq!(index.meta("model_version").unwrap().as_deref(),Some("keep-model"));
+        assert_eq!(index.meta("pq_json").unwrap().as_deref(),Some("keep-codebook"));
+        let again=index.capture_img_identities(&AtomicBool::new(false),|_|{}).unwrap();assert_eq!((again.imgs_existing,again.imgs_added),(2,0));
+        index.db.execute("DELETE FROM img_identity",[]).unwrap();
+        let mut changed=original.clone();changed.push(0);fs::write(&source,changed).unwrap();
+        let refused=index.capture_img_identities(&AtomicBool::new(false),|_|{}).unwrap();
+        assert_eq!((refused.sources_skipped,refused.imgs_added,refused.imgs_failed),(1,0,2));
+        assert_eq!(index.db.query_row("SELECT COUNT(*) FROM img_identity",[],|row|row.get::<_,u64>(0)).unwrap(),0);
+    }
+
+    #[test]
+    fn changed_npk_preview_and_all_search_paths_keep_compatible_img_only() {
+        let (task,index,query,vector)=changed_img_fixture();
+        let (semantic,visual,exact)=index.recall_candidates(Some(&vector),Some(crate::visual::fingerprint(&query).unwrap())).unwrap();
+        for pool in [semantic,visual,exact]{assert_eq!(pool.len(),1);assert_eq!(pool.peek().unwrap().0.id,1);}
+        let query_path=task.path().join("query.png");query.save(&query_path).unwrap();
+        let request=||SearchRequest{kind:"image".into(),image_path:Some(label(&query_path)),limit:10,color_weight:0.2};
+        let result=index.search_with_features("fixture-model",|_|Ok(vector.clone()),request()).unwrap();
+        assert_eq!(result.hits.len(),1);assert!(result.engine.starts_with("像素精确"));
+        assert_eq!(result.hits[0].asset.inner_path.as_deref(),Some("sprite/keep.img"));
+        let similar=RgbaImage::from_pixel(1,1,image::Rgba([99,88,77,255]));similar.save(&query_path).unwrap();
+        let second=RgbaImage::from_pixel(1,1,image::Rgba([10,20,200,255]));
+        let mut calls=0;
+        let result=index.search_with_features("fixture-model",|pixels|{calls+=1;if calls>1{assert!(same_visible_pixels(pixels,&query)||same_visible_pixels(pixels,&second),"rerank must never infer on changed/bad IMG");}Ok(vector.clone())},request()).unwrap();
+        assert!(calls>1);assert_eq!(result.hits.len(),1);assert!(result.engine.starts_with("SigLIP"));
+        assert_eq!(result.hits[0].asset.inner_path.as_deref(),Some("sprite/keep.img"));
+        assert_eq!(result.hits[0].asset.tags,vec!["IMG · 2 帧"]);
+    }
+
+    #[test]
+    fn img_compatibility_cache_tracks_current_stamp_and_does_not_abort_on_bad_package() {
+        let (task,index,query,vector)=changed_img_fixture();
+        assert_eq!(index.list_assets(1).unwrap().len(),1);
+        let source=task.path().join("materials/sprite.npk");
+        let keep=compatibility_img(&[[10,20,200,255],[200,20,10,255]]);
+        compatibility_npk(&source,&[("sprite/keep.img",keep),("sprite/changed.img",compatibility_img(&[[100,50,0,255]])),("sprite/bad.img",b"invalid IMG".to_vec())]);
+        let mut bytes=fs::read(&source).unwrap();bytes.push(0);fs::write(&source,bytes).unwrap();
+        let assets=index.list_assets(1).unwrap();assert_eq!(assets.len(),1);assert_eq!(assets[0].inner_path.as_deref(),Some("sprite/keep.img"));
+        fs::write(&source,b"broken NPK header").unwrap();
+        assert!(index.list_assets(1).unwrap().is_empty());
+        let (semantic,visual,exact)=index.recall_candidates(Some(&vector),Some(crate::visual::fingerprint(&query).unwrap())).unwrap();
+        assert!(semantic.is_empty()&&visual.is_empty()&&exact.is_empty());
+    }
+
+    #[test]
+    fn duplicate_current_img_names_are_resolved_by_payload_digest_and_missing_identity_is_not_guessed() {
+        let (task,mut index,query,_vector)=changed_img_fixture();
+        let source=task.path().join("materials/sprite.npk");
+        let keep=compatibility_img(&[[10,20,200,255],[200,20,10,255]]);
+        let changed=compatibility_img(&[[90,80,70,255],[60,50,40,255]]);
+        assert_eq!(keep.len(),changed.len());
+        compatibility_npk(&source,&[("sprite/keep.img",changed),("sprite/keep.img",keep)]);
+        let resolved=index.resolve_candidate(1,&mut HashMap::new()).unwrap().unwrap();
+        assert_eq!(resolved.entry,1,"same name and byte count are insufficient without the saved digest");
+        assert!(same_visible_pixels(&resolved.read().unwrap().decode_frame(0).unwrap(),&query));
+        index.db.execute("DELETE FROM img_identity WHERE img=1",[]).unwrap();
+        index.bind_root(&task.path().join("materials")).unwrap();
+        assert!(index.resolve_candidate(1,&mut HashMap::new()).unwrap().is_none());
+        assert!(index.list_assets(1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn changed_npk_reuses_only_identical_img_and_reports_current_entry() {
+        let (_task,index,_query,_vector) = changed_img_fixture();
+        let assets = index.list_assets(1).unwrap();
+        assert_eq!(assets.len(),1,"a changed NPK must retain its unchanged IMG");
+        assert_eq!(assets[0].inner_path.as_deref(),Some("sprite/keep.img"));
+        assert_eq!(assets[0].frame_index,Some(0));
+        assert_eq!(assets[0].tags,vec!["IMG · 2 帧"]);
+    }
+
+    fn compatibility_img(pixels: &[[u8;4]]) -> Vec<u8> {
+        let mut bytes=b"Neople Img File\0".to_vec();
+        for value in [(pixels.len()*36) as i32,0,2,pixels.len() as i32] {bytes.extend(value.to_le_bytes());}
+        for _ in pixels { for value in [0x10i32,5,1,1,4,0,0,1,1] {bytes.extend(value.to_le_bytes());} }
+        for pixel in pixels {bytes.extend(pixel);}
+        bytes
+    }
+
+    fn compatibility_npk(path: &Path, entries: &[(&str,Vec<u8>)]) {
+        use sha2::{Digest,Sha256};
+        let mut bytes=b"NeoplePack_Bill\0".to_vec();
+        bytes.extend((entries.len() as i32).to_le_bytes());
+        let mut offset=20+entries.len()*264+32;
+        for (name,payload) in entries {
+            bytes.extend((offset as i32).to_le_bytes());bytes.extend((payload.len() as i32).to_le_bytes());
+            let mut encoded=[0u8;256];encoded[..name.len()].copy_from_slice(name.as_bytes());
+            let key=b"puchikon@neople dungeon and fighter ";
+            for (i,value) in encoded.iter_mut().enumerate(){*value^=if i<key.len(){key[i]}else if i<255{b"DNF"[i%3]}else{0};}
+            bytes.extend(encoded);offset+=payload.len();
+        }
+        bytes.extend(Sha256::digest(&bytes[..bytes.len()/17*17]));
+        for (_,payload) in entries {bytes.extend(payload);}
+        fs::write(path,bytes).unwrap();
+    }
+
+    fn changed_img_fixture() -> (tempfile::TempDir,CompactIndex,RgbaImage,Vec<f32>) {
+        use sha2::{Digest,Sha256};
+        let task=tempfile::tempdir().unwrap();let root=task.path().join("materials");fs::create_dir(&root).unwrap();
+        let source=root.join("sprite.npk");
+        let keep=compatibility_img(&[[10,20,200,255],[200,20,10,255]]);
+        compatibility_npk(&source,&[("sprite/keep.img",keep.clone()),("sprite/changed.img",compatibility_img(&[[20,200,10,255]])),("sprite/bad.img",compatibility_img(&[[255,255,255,255]]))]);
+        let mut index=CompactIndex::open(&task.path().join("index")).unwrap();
+        index.catalogue(&root,&AtomicBool::new(false),|_|{}).unwrap();
+        let vector=vec![1.0;768];let pq=ProductQuantizer::train(&[vector.clone()],CODE_SIZE,1).unwrap();
+        index.db.execute("INSERT INTO meta VALUES('pq_json',?)",[serde_json::to_string(&pq).unwrap()]).unwrap();
+        index.db.execute("INSERT INTO meta VALUES('model_version','fixture-model')",[]).unwrap();
+        index.pq=Some(pq);
+        index.db.execute_batch("CREATE TABLE IF NOT EXISTS img_identity(img INTEGER PRIMARY KEY REFERENCES imgs(id) ON DELETE CASCADE,inner_path TEXT NOT NULL,payload_bytes INTEGER NOT NULL,sha256 BLOB NOT NULL)").unwrap();
+        let archive=NpkArchive::open(&source).unwrap();let raw=fs::read(&source).unwrap();
+        let query=archive.read_img(&archive.entries()[0]).unwrap().decode_frame(0).unwrap();
+        for (entry,item) in archive.entries().iter().enumerate() {
+            let img=archive.read_img(item).unwrap();let scan=crate::visual::scan(&img,&AtomicBool::new(false)).unwrap();
+            let mut views=Vec::new();for record in &scan.records {views.extend(record.frame.to_le_bytes());views.extend(record.hash.to_le_bytes());views.extend(record.color.to_le_bytes());views.extend(index.pq.as_ref().unwrap().encode(&vector).unwrap());}
+            index.db.execute("UPDATE imgs SET state=1,views=?,fprints=?,visual_done=1 WHERE entry=?",params![views,crate::visual::encode_records(&scan.records),entry]).unwrap();
+            let id:i64=index.db.query_row("SELECT id FROM imgs WHERE entry=?",[entry],|r|r.get(0)).unwrap();
+            index.db.execute("INSERT OR REPLACE INTO img_identity VALUES(?,?,?,?)",params![id,item.inner_path,item.size,Sha256::digest(&raw[item.offset as usize..(item.offset+item.size) as usize]).to_vec()]).unwrap();
+        }
+        compatibility_npk(&source,&[("sprite/changed.img",compatibility_img(&[[100,50,0,255]])),("sprite/bad.img",b"invalid IMG".to_vec()),("sprite/keep.img",keep)]);
+        index.bind_root(&root).unwrap();
+        (task,index,query,vector)
+    }
+
+    #[test]
+    fn mismatched_sources_do_not_consume_preview_or_recall_capacity() {
+        let (_task,index,pixels,vector) = index_with_many_unusable_sources(false);
+        assert_eq!(index.list_assets(1).unwrap().len(),1);
+        let (semantic,visual,exact) = index.recall_candidates(Some(&vector),Some(crate::visual::fingerprint(&pixels).unwrap())).unwrap();
+        for pool in [semantic,visual,exact] {
+            assert_eq!(pool.len(),1,"version-mismatched rows must not fill bounded candidate heaps");
+            assert_eq!(pool.peek().unwrap().0.id,131);
+        }
+        assert_eq!(index.stats().unwrap().img_indexed,131);
+    }
+
+    #[test]
+    fn missing_sources_do_not_fill_semantic_visual_or_exact_recall_heaps() {
+        let (_task, index, pixels, vector) = index_with_many_missing_sources();
+        let (semantic,visual,exact) = index.recall_candidates(Some(&vector),Some(crate::visual::fingerprint(&pixels).unwrap())).unwrap();
+        for pool in [semantic,visual,exact] {
+            assert_eq!(pool.len(),1,"missing rows must be removed before filling bounded candidate heaps");
+            assert_eq!(pool.peek().unwrap().0.id,131);
+        }
+        assert_eq!(index.stats().unwrap().img_indexed,131);
+    }
+
+    #[test]
+    fn missing_sources_do_not_consume_the_preview_limit() {
+        let (_task, index, _pixels, _vector) = index_with_many_missing_sources();
+        let assets = index.list_assets(1).unwrap();
+        assert_eq!(assets.len(),1,"missing IMG rows must be excluded before LIMIT");
+        assert!(assets[0].path.ends_with("z-present.npk"));
+        assert_eq!(index.stats().unwrap().img_indexed,131,"all saved feature rows must stay intact");
+    }
+
+    fn index_with_many_missing_sources() -> (tempfile::TempDir, CompactIndex, RgbaImage, Vec<f32>) {
+        index_with_many_unusable_sources(true)
+    }
+
+    fn index_with_many_unusable_sources(missing: bool) -> (tempfile::TempDir, CompactIndex, RgbaImage, Vec<f32>) {
+        let task = tempfile::tempdir().unwrap();
+        let root = task.path().join("materials");
+        fs::create_dir(&root).unwrap();
+        let present = root.join("z-present.npk");
+        semantic_backfill_npk(&present);
+        let archive = NpkArchive::open(&present).unwrap();
+        let pixels = archive.read_img(&archive.entries()[0]).unwrap().decode_frame(0).unwrap();
+        let (hash,color,exact) = crate::visual::fingerprint(&pixels).unwrap();
+        let vector = vec![1.0;768];
+        let pq = ProductQuantizer::train(&[vector.clone()],CODE_SIZE,1).unwrap();
+        let mut views = Vec::new();
+        views.extend(0u32.to_le_bytes());
+        views.extend(hash.to_le_bytes());
+        views.extend(color.to_le_bytes());
+        views.extend(pq.encode(&vector).unwrap());
+        let records = crate::visual::encode_records(&[crate::visual::VisualRecord {frame:0,hash,color,exact}]);
+        let mut index = CompactIndex::open(&task.path().join("index")).unwrap();
+        index.db.execute("INSERT INTO meta VALUES('root',?)",[label(&root)]).unwrap();
+        index.db.execute("INSERT INTO meta VALUES('pq_json',?)",[serde_json::to_string(&pq).unwrap()]).unwrap();
+        index.pq = Some(pq);
+        for id in 1..=131i64 {
+            let path = if id==131 {present.clone()} else {root.join(format!("a-missing-{id:03}.npk"))};
+            if !missing && id!=131 { fs::write(&path,b"changed version").unwrap(); }
+            let source_stamp = if id==131 {stamp(&present).unwrap()} else {"missing-stamp".to_owned()};
+            index.db.execute("INSERT INTO sources(id,path,stamp,catalogued) VALUES(?,?,?,1)",params![id,label(&path),source_stamp]).unwrap();
+            index.db.execute("INSERT INTO imgs(id,source,entry,frames,version,state,views,fprints) VALUES(?,?,0,4,2,1,?,?)",params![id,id,views,records]).unwrap();
+        }
+        index.bind_root(&root).unwrap();
+        (task,index,pixels,vector)
+    }
+
+    #[test]
     fn semantic_backfill_completes_without_rescanning_or_replacing_saved_visual_errors() {
         let temporary = tempfile::tempdir().unwrap();
         let mut index = seed_semantic_clone_index(&temporary.path().join("index"));
@@ -1939,6 +2617,7 @@ mod tests {
             .unwrap();
         assert_eq!(calls.get(), 1);
         assert_eq!(stats.img_ready, 1);
+        assert_eq!(index.db.query_row("SELECT COUNT(*) FROM img_identity WHERE img=101",[],|row|row.get::<_,u64>(0)).unwrap(),1,"newly built usable IMG must carry its original raw identity");
         let after: (u32, Vec<u8>, u32, u32, usize, String) = index
             .db
             .query_row(

@@ -1,6 +1,37 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, test } from 'vitest';
 import App from './App';
+import * as app from './App';
+
+test('missing NPKs are a non-blocking collapsed notice', () => {
+  expect(app).toHaveProperty('MissingNpkNotice');
+  const markup = renderToStaticMarkup(<app.MissingNpkNotice missingNpks={['sprite_missing.NPK', 'nested/optional.NPK']}/>);
+  expect(markup).toContain('缺少 2 个 NPK');
+  expect(markup).toContain('已有索引保留，检索将跳过缺失文件');
+  expect(markup).toContain('查看缺失的 NPK');
+  expect(markup).not.toContain('role="alert"');
+  expect(markup).not.toContain('disabled');
+  expect(markup).not.toContain('sprite_missing.NPK');
+  expect(renderToStaticMarkup(<app.MissingNpkNotice missingNpks={[]}/>)).toBe('');
+});
+
+test('version mismatches are non-blocking and listed separately from missing NPKs', () => {
+  const mismatchOnly = renderToStaticMarkup(<app.MissingNpkNotice mismatchedNpks={['nested/changed.NPK']}/>);
+  expect(mismatchOnly).toContain('版本不匹配 1 个 NPK');
+  expect(mismatchOnly).toContain('按 IMG 核验素材，复用兼容 IMG 的现有索引，仅跳过变化或无法读取的 IMG');
+  expect(mismatchOnly).not.toContain('IMG／帧');
+  expect(mismatchOnly).not.toContain('跳过不兼容资源');
+  expect(mismatchOnly).toContain('查看版本不匹配的 NPK');
+  expect(mismatchOnly).not.toContain('缺少');
+  expect(mismatchOnly).not.toContain('nested/changed.NPK');
+  expect(mismatchOnly).not.toContain('role="alert"');
+  expect(mismatchOnly).not.toContain('disabled');
+  const mixed = renderToStaticMarkup(<app.MissingNpkNotice missingNpks={['missing.NPK']} mismatchedNpks={['changed.NPK']}/>);
+  expect(mixed).toContain('缺少 1 个 NPK');
+  expect(mixed).toContain('版本不匹配 1 个 NPK');
+  expect(mixed.match(/<details/g)).toHaveLength(2);
+  expect(renderToStaticMarkup(<app.MissingNpkNotice missingNpks={[]} mismatchedNpks={[]}/>)).toBe('');
+});
 
 test('workbench offers image selection and paste without text search controls', () => {
   const markup = renderToStaticMarkup(<App/>);

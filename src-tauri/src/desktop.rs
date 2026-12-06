@@ -16,6 +16,16 @@ fn list_assets(host: State<'_, Arc<Host>>, limit: usize) -> Vec<Asset> { host.as
 #[tauri::command]
 fn import_folder(host: State<'_, Arc<Host>>, path: String) -> DesktopResult<JobStatus> { host.start_import(PathBuf::from(path)).map_err(error) }
 #[tauri::command]
+async fn bind_source(host: State<'_, Arc<Host>>, path: String) -> DesktopResult<AppSnapshot> {
+    let host = Arc::clone(host.inner());
+    tauri::async_runtime::spawn_blocking(move || host.bind_source(&PathBuf::from(path))).await.map_err(error)?.map_err(error)
+}
+#[tauri::command]
+async fn remove_source(host: State<'_, Arc<Host>>, path: String) -> DesktopResult<AppSnapshot> {
+    let host = Arc::clone(host.inner());
+    tauri::async_runtime::spawn_blocking(move || host.remove_source(&PathBuf::from(path))).await.map_err(error)?.map_err(error)
+}
+#[tauri::command]
 async fn start_training(host: State<'_, Arc<Host>>, path: String, excluded_npks: Option<Vec<String>>, default_rules: Option<DefaultExclusionRules>) -> DesktopResult<JobStatus> {
     let host = Arc::clone(host.inner());
     tauri::async_runtime::spawn_blocking(move || host.start_training_with_options(PathBuf::from(path), excluded_npks, default_rules)).await.map_err(error)?.map_err(error)
@@ -55,6 +65,6 @@ pub fn run() {
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init()).manage(host)
-        .invoke_handler(tauri::generate_handler![get_status, get_job, list_assets, import_folder, start_training, preview_training_exclusions, cancel_import, open_download, search, configure_model, upload_image])
+        .invoke_handler(tauri::generate_handler![get_status, get_job, list_assets, import_folder, bind_source, remove_source, start_training, preview_training_exclusions, cancel_import, open_download, search, configure_model, upload_image])
         .run(tauri::generate_context!()).expect("DNFVision WebView2 启动失败");
 }

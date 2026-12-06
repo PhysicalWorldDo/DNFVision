@@ -1,30 +1,59 @@
-//! Uses the task's existing synthetic NPKs. Source packages are never modified.
+//! Builds synthetic NPK fixtures in the test process's temporary directory.
 use rusqlite::{params, Connection};
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 use vision_core::{
     compact::CompactIndex,
     exclusions::{
-        normalize_custom_exclusions, preview_npk_exclusions, preview_npk_exclusions_with_rules,
+        normalize_custom_exclusions, preview_npk_exclusions_with_rules,
         DefaultExclusionRules,
     },
     Engine,
 };
 
-fn sources() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.work/npk-exclusions-20261202/fixtures/sources")
+fn legacy_index(directory: &std::path::Path) -> anyhow::Result<CompactIndex> {
+    let index=CompactIndex::open(directory)?;
+    let db=Connection::open(directory.join("compact.sqlite3"))?;
+    db.execute("INSERT OR IGNORE INTO meta VALUES('default_exclusion_rules',?)",[serde_json::to_string(&DefaultExclusionRules{official_only:false,..DefaultExclusionRules::default()})?])?;
+    Ok(index)
+}
+fn sources() -> tempfile::TempDir {
+    let directory = tempfile::Builder::new()
+        .prefix("exclusions-sources-")
+        .tempdir()
+        .unwrap();
+    for (name, paths) in [
+        ("custom.NPK", vec!["sprite/map/npc/custom-a.img", "sprite/item/custom-b.img"]),
+        ("mixed.NPK", vec![
+            "sprite/character/mage/equipment/avatar/coat/a.img",
+            "SPRITE/MONSTER/Goblin/weapon/sword.img",
+            "sprite/map/effect/a.img",
+        ]),
+        ("player_weapon.nPk", vec![
+            "sprite/character/swordman/equipment/weapon/sword.img",
+            "sprite/item/weapon/icon.img",
+        ]),
+        ("sprite_character_swordman_equipment_avatar_coat.NPK", vec![
+            "sprite/synthetic/coat-a.img", "sprite/synthetic/coat-b.img",
+        ]),
+    ] {
+        write_npk(&directory.path().join(name), &paths);
+    }
+    let keep: Vec<String> = (0..256)
+        .map(|index| format!("sprite/synthetic_training/fixture-{index:03}.img"))
+        .collect();
+    let paths: Vec<&str> = keep.iter().map(String::as_str).collect();
+    write_npk(&directory.path().join("keep.NPK"), &paths);
+    fs::write(directory.path().join("SYNTHETIC.txt"), b"Generated test data; no game resources.").unwrap();
+    directory
 }
 fn index_directory() -> tempfile::TempDir {
-    let temporary =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.work/npk-exclusions-20261202/tmp");
-    fs::create_dir_all(&temporary).unwrap();
     tempfile::Builder::new()
         .prefix("exclusions-core-")
-        .tempdir_in(temporary)
+        .tempdir()
         .unwrap()
 }
 fn row(db: &Connection, name: &str) -> (i64, Vec<u8>, Vec<u8>) {
@@ -33,7 +62,8 @@ fn row(db: &Connection, name: &str) -> (i64, Vec<u8>, Vec<u8>) {
 
 #[test]
 fn preview_distinguishes_whole_and_partial_defaults_and_keeps_monster_weapon() {
-    let preview = preview_npk_exclusions(&sources()).unwrap();
+    let source = sources();
+    let preview = preview_npk_exclusions_with_rules(source.path(), &DefaultExclusionRules { official_only:false, ..DefaultExclusionRules::default() }).unwrap();
     assert_eq!(
         (
             preview.total_npk,
@@ -66,9 +96,10 @@ fn preview_distinguishes_whole_and_partial_defaults_and_keeps_monster_weapon() {
 
 #[test]
 fn selection_is_case_insensitive_sorted_and_rejects_outside_or_unknown_paths() {
+    let source = sources();
     assert_eq!(
         normalize_custom_exclusions(
-            &sources(),
+            source.path(),
             &[
                 "PLAYER_WEAPON.NPK".into(),
                 "custom.npk".into(),
@@ -90,7 +121,7 @@ fn selection_is_case_insensitive_sorted_and_rejects_outside_or_unknown_paths() {
         "",
     ] {
         assert!(
-            normalize_custom_exclusions(&sources(), &[value.into()]).is_err(),
+            normalize_custom_exclusions(source.path(), &[value.into()]).is_err(),
             "accepted {value}"
         );
     }
@@ -99,9 +130,10 @@ fn selection_is_case_insensitive_sorted_and_rejects_outside_or_unknown_paths() {
 #[test]
 fn manual_exclusion_removes_old_vectors_even_when_cancelled_and_resume_uses_saved_selection() {
     let directory = index_directory();
-    let mut index = CompactIndex::open(directory.path()).unwrap();
+    let source = sources();
+    let mut index = legacy_index(directory.path()).unwrap();
     let initial = index
-        .catalogue(&sources(), &AtomicBool::new(false), |_| {})
+        .catalogue(source.path(), &AtomicBool::new(false), |_| {})
         .unwrap();
     assert_eq!(initial.img_total, 260);
     let db = Connection::open(directory.path().join("compact.sqlite3")).unwrap();
@@ -125,7 +157,7 @@ fn manual_exclusion_removes_old_vectors_even_when_cancelled_and_resume_uses_save
         .unwrap();
     let stats = index
         .catalogue_with_exclusions(
-            &sources(),
+            source.path(),
             &["CUSTOM.npk".into()],
             &AtomicBool::new(true),
             |_| {},
@@ -153,20 +185,20 @@ fn manual_exclusion_removes_old_vectors_even_when_cancelled_and_resume_uses_save
     );
     assert_eq!(stats.model_version, "preserve-model");
     drop(index);
-    let mut index = CompactIndex::open(directory.path()).unwrap();
+    let mut index = legacy_index(directory.path()).unwrap();
     let resumed = index
-        .catalogue(&sources(), &AtomicBool::new(false), |_| {})
+        .catalogue(source.path(), &AtomicBool::new(false), |_| {})
         .unwrap();
     assert_eq!((resumed.img_total, resumed.img_excluded), (258, 7));
     let cancel = AtomicBool::new(false);
     index
-        .catalogue_with_exclusions(&sources(), &[], &cancel, |_| {
+        .catalogue_with_exclusions(source.path(), &[], &cancel, |_| {
             cancel.store(true, Ordering::Relaxed)
         })
         .unwrap();
     assert_eq!(row(&db, "keep.NPK"), keep);
     let finished = index
-        .catalogue(&sources(), &AtomicBool::new(false), |_| {})
+        .catalogue(source.path(), &AtomicBool::new(false), |_| {})
         .unwrap();
     assert_eq!(
         (
@@ -184,10 +216,11 @@ fn manual_exclusion_removes_old_vectors_even_when_cancelled_and_resume_uses_save
 #[test]
 fn invalid_manual_selection_leaves_committed_library_and_metadata_unchanged() {
     let directory = index_directory();
-    let mut index = CompactIndex::open(directory.path()).unwrap();
+    let source = sources();
+    let mut index = legacy_index(directory.path()).unwrap();
     index
         .catalogue_with_exclusions(
-            &sources(),
+            source.path(),
             &["custom.NPK".into()],
             &AtomicBool::new(false),
             |_| {},
@@ -195,14 +228,14 @@ fn invalid_manual_selection_leaves_committed_library_and_metadata_unchanged() {
         .unwrap();
     assert!(index
         .catalogue_with_exclusions(
-            &sources(),
+            source.path(),
             &["missing.NPK".into()],
             &AtomicBool::new(false),
             |_| {}
         )
         .is_err());
     let stats = index
-        .catalogue(&sources(), &AtomicBool::new(false), |_| {})
+        .catalogue(source.path(), &AtomicBool::new(false), |_| {})
         .unwrap();
     assert_eq!((stats.img_total, stats.img_excluded), (258, 7));
 }
@@ -210,10 +243,13 @@ fn invalid_manual_selection_leaves_committed_library_and_metadata_unchanged() {
 #[test]
 fn engine_explicit_empty_clears_saved_selection_and_old_entrypoint_reuses_it() {
     let directory = index_directory();
+    let source = sources();
+    let _index=legacy_index(directory.path()).unwrap();
+    drop(_index);
     let mut engine = Engine::open(directory.path()).unwrap();
     let first = engine
         .compact_catalogue_with_exclusions(
-            &sources(),
+            source.path(),
             &["custom.NPK".into()],
             &AtomicBool::new(false),
             |_| {},
@@ -221,11 +257,11 @@ fn engine_explicit_empty_clears_saved_selection_and_old_entrypoint_reuses_it() {
         .unwrap();
     assert_eq!(first.img_total, 258);
     let same = engine
-        .compact_catalogue(&sources(), &AtomicBool::new(false), |_| {})
+        .compact_catalogue(source.path(), &AtomicBool::new(false), |_| {})
         .unwrap();
     assert_eq!(same.img_total, 258);
     let cleared = engine
-        .compact_catalogue_with_exclusions(&sources(), &[], &AtomicBool::new(false), |_| {})
+        .compact_catalogue_with_exclusions(source.path(), &[], &AtomicBool::new(false), |_| {})
         .unwrap();
     assert_eq!(cleared.img_total, 260);
 }
@@ -233,7 +269,6 @@ fn engine_explicit_empty_clears_saved_selection_and_old_entrypoint_reuses_it() {
 // This fixture includes IMG paths matched by both categories, including a
 // weapon IMG in an avatar-named NPK. Monster weapons must remain available.
 fn rule_sources(directory: &tempfile::TempDir) -> PathBuf {
-    use sha2::{Digest, Sha256};
     let source = directory.path().join("rule-sources");
     fs::create_dir(&source).unwrap();
     for (name, paths) in [
@@ -256,39 +291,44 @@ fn rule_sources(directory: &tempfile::TempDir) -> PathBuf {
             ],
         ),
     ] {
-        let mut image = b"Neople Img File\0".to_vec();
-        for n in [36i32, 0, 2, 1, 0x10, 5, 1, 1, 4, 0, 0, 1, 1] {
-            image.extend(n.to_le_bytes());
-        }
-        image.extend([10, 20, 30, 255]);
-        let mut npk = b"NeoplePack_Bill\0".to_vec();
-        npk.extend((paths.len() as i32).to_le_bytes());
-        let mut offset = 20 + paths.len() * 264 + 32;
-        for path in &paths {
-            npk.extend((offset as i32).to_le_bytes());
-            npk.extend((image.len() as i32).to_le_bytes());
-            offset += image.len();
-            let mut encoded = [0u8; 256];
-            encoded[..path.len()].copy_from_slice(path.as_bytes());
-            let key = b"puchikon@neople dungeon and fighter ";
-            for (i, value) in encoded.iter_mut().enumerate() {
-                *value ^= if i < key.len() {
-                    key[i]
-                } else if i < 255 {
-                    b"DNF"[i % 3]
-                } else {
-                    0
-                };
-            }
-            npk.extend(encoded);
-        }
-        npk.extend(Sha256::digest(&npk[..npk.len() / 17 * 17]));
-        for _ in paths {
-            npk.extend(&image);
-        }
-        fs::write(source.join(name), npk).unwrap();
+        write_npk(&source.join(name), &paths);
     }
     source
+}
+
+fn write_npk(path: &Path, paths: &[&str]) {
+    use sha2::{Digest, Sha256};
+    let mut image = b"Neople Img File\0".to_vec();
+    for n in [36i32, 0, 2, 1, 0x10, 5, 1, 1, 4, 0, 0, 1, 1] {
+        image.extend(n.to_le_bytes());
+    }
+    image.extend([10, 20, 30, 255]);
+    let mut npk = b"NeoplePack_Bill\0".to_vec();
+    npk.extend((paths.len() as i32).to_le_bytes());
+    let mut offset = 20 + paths.len() * 264 + 32;
+    for inner in paths {
+        npk.extend((offset as i32).to_le_bytes());
+        npk.extend((image.len() as i32).to_le_bytes());
+        offset += image.len();
+        let mut encoded = [0u8; 256];
+        encoded[..inner.len()].copy_from_slice(inner.as_bytes());
+        let key = b"puchikon@neople dungeon and fighter ";
+        for (i, value) in encoded.iter_mut().enumerate() {
+            *value ^= if i < key.len() {
+                key[i]
+            } else if i < 255 {
+                b"DNF"[i % 3]
+            } else {
+                0
+            };
+        }
+        npk.extend(encoded);
+    }
+    npk.extend(Sha256::digest(&npk[..npk.len() / 17 * 17]));
+    for _ in paths {
+        npk.extend(&image);
+    }
+    fs::write(path, npk).unwrap();
 }
 
 #[test]
@@ -297,7 +337,7 @@ fn default_rules_are_enabled_and_preview_counts_each_category_and_overlap() {
     let source = rule_sources(&directory);
     assert_eq!(
         serde_json::to_value(DefaultExclusionRules::default()).unwrap(),
-        serde_json::json!({"playerAvatar": true, "playerWeapon": true})
+        serde_json::json!({"officialOnly":true,"playerAvatar": true, "playerWeapon": true})
     );
     for (avatar, weapon, whole, partial, excluded) in [
         (true, true, 1, 1, 6),
@@ -306,6 +346,7 @@ fn default_rules_are_enabled_and_preview_counts_each_category_and_overlap() {
         (false, false, 0, 0, 0),
     ] {
         let rules = DefaultExclusionRules {
+            official_only: false,
             player_avatar: avatar,
             player_weapon: weapon,
         };
@@ -349,7 +390,7 @@ fn toggling_rules_is_incremental_persisted_and_resume_keeps_unaffected_features(
     let directory = index_directory();
     let source = rule_sources(&directory);
     let data = directory.path().join("index");
-    let mut index = CompactIndex::open(&data).unwrap();
+    let mut index = legacy_index(&data).unwrap();
     assert_eq!(
         index
             .catalogue(&source, &AtomicBool::new(false), |_| {})
@@ -385,6 +426,7 @@ fn toggling_rules_is_incremental_persisted_and_resume_keeps_unaffected_features(
         (true, true, 2, 6),
     ] {
         let rules = DefaultExclusionRules {
+            official_only: false,
             player_avatar: avatar,
             player_weapon: weapon,
         };
@@ -417,6 +459,7 @@ fn toggling_rules_is_incremental_persisted_and_resume_keeps_unaffected_features(
         );
     }
     let disabled = DefaultExclusionRules {
+            official_only: false,
         player_avatar: false,
         player_weapon: false,
     };
@@ -433,7 +476,7 @@ fn toggling_rules_is_incremental_persisted_and_resume_keeps_unaffected_features(
         (resumed.img_total, resumed.img_excluded, resumed.trained),
         (8, 0, true)
     );
-    let enabled = DefaultExclusionRules::default();
+    let enabled = DefaultExclusionRules { official_only:false, ..DefaultExclusionRules::default() };
     let stopped = engine
         .compact_catalogue_with_options(&source, &[], &enabled, &AtomicBool::new(true), |_| {})
         .unwrap();
@@ -473,7 +516,7 @@ fn changing_rules_keeps_unreadable_packages_reported_without_stopping_other_sour
     let source = rule_sources(&directory);
     fs::write(source.join("broken.NPK"), b"synthetic invalid NPK").unwrap();
     let data = directory.path().join("index");
-    let mut index = CompactIndex::open(&data).unwrap();
+    let mut index = legacy_index(&data).unwrap();
     index
         .catalogue(&source, &AtomicBool::new(false), |_| {})
         .unwrap();
@@ -482,6 +525,7 @@ fn changing_rules_keeps_unreadable_packages_reported_without_stopping_other_sour
             &source,
             &[],
             &DefaultExclusionRules {
+            official_only: false,
                 player_avatar: false,
                 player_weapon: false,
             },

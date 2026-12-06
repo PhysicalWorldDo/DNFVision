@@ -10,7 +10,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$taskRoot = if ($WorkDir) { [IO.Path]::GetFullPath($WorkDir) } else { Join-Path $projectRoot '.work\desktop-toolbox-20261202' }
+$taskBase = Join-Path $projectRoot '.work\release-consolidation'
+$taskRoot = if ($WorkDir) { [IO.Path]::GetFullPath($WorkDir) } else { $taskBase }
 $taskTemp = Join-Path $taskRoot 'tmp'
 $releaseRoot = Join-Path $projectRoot 'release'
 $priorTask = Join-Path $projectRoot '.work\compact-img-index-20261201'
@@ -36,6 +37,32 @@ function Require-File([string]$Path) {
     }
 }
 
+function Assert-ExecutableAvailable([string]$Path) {
+    if (Test-Path -LiteralPath $Path) {
+        try {
+            $handle = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            $handle.Dispose()
+        } catch {
+            throw "Cannot update the fixed EXE (running, occupied or not writable): $Path. Close the application and retry."
+        }
+    }
+}
+
+function Publish-PortableFiles([string]$Staging, [string]$Destination) {
+    Assert-ExecutableAvailable (Join-Path $Destination 'DNFVision.exe')
+    $data = Join-Path $Destination 'data'
+    $preserveData = Test-Path -LiteralPath $data
+    if ($preserveData -and -not (Test-Path -LiteralPath $data -PathType Container)) { throw "User data path is not a directory: $data" }
+    New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+    foreach ($item in Get-ChildItem -LiteralPath $Staging -Force) {
+        if ($preserveData -and $item.Name -eq 'data') { continue }
+        Copy-Item -LiteralPath $item.FullName -Destination $Destination -Recurse -Force
+    }
+}
+
+if (-not $taskRoot.Equals($taskBase, [StringComparison]::OrdinalIgnoreCase)) { Assert-InDirectory $taskRoot $taskBase }
+Assert-InDirectory $taskRoot $projectRoot
+
 $runtimeFiles = @('onnxruntime.dll', 'onnxruntime_providers_shared.dll', 'DirectML.dll')
 $crtFiles = @('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
 Require-File $IndexPath
@@ -45,22 +72,19 @@ foreach ($name in $crtFiles) { Require-File (Join-Path $CrtDir $name) }
 $application = Get-Content -LiteralPath (Join-Path $projectRoot 'src-tauri\tauri.conf.json') -Raw -Encoding utf8 | ConvertFrom-Json
 $version = [string]$application.version
 if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$') { throw "Invalid package version: $version" }
-$artifactName = "DNFVision-$version-win-x64"
-$packageName = $artifactName
-$destination = Join-Path $releaseRoot $packageName
-if (Test-Path -LiteralPath $destination) {
-    $packageName = "$artifactName-$(Get-Date -Format 'yyyyMMdd-HHmmss')-$([Guid]::NewGuid().ToString('N').Substring(0, 6))"
-    $destination = Join-Path $releaseRoot $packageName
-}
+$artifactName = 'DNFVision-win-x64'
+$destination = $releaseRoot
+Assert-ExecutableAvailable (Join-Path $destination 'DNFVision.exe')
 $stageRoot = Join-Path $taskRoot ("package-" + [Guid]::NewGuid().ToString('N'))
 $staging = Join-Path $stageRoot 'files'
 Assert-InDirectory $stageRoot $taskRoot
-Assert-InDirectory $destination $releaseRoot
+Assert-InDirectory $destination $projectRoot
 New-Item -ItemType Directory -Path $taskTemp, $releaseRoot, $staging -Force | Out-Null
 $savedTemp = $env:TEMP
 $savedTmp = $env:TMP
 $savedTarget = $env:CARGO_TARGET_DIR
 Push-Location -LiteralPath $projectRoot
+$packageSucceeded = $false
 try {
     $env:TEMP = $taskTemp
     $env:TMP = $taskTemp
@@ -109,9 +133,11 @@ try {
 
 解压整个压缩包到有写入权限的目录，直接双击 DNFVision.exe。程序以 EXE 所在目录为工作区，前端界面已嵌入，无需 Rust、Node.js、Python 或启动脚本。
 
-本包已含预建索引、图像识别模型和本地推理运行库；仅使用图片/截图识别时无需训练。自选素材需要建立索引时，进入“训练与建库”页面，可查看模型下载链接、任务进度并停止/续建。这里生成素材特征和检索码本，不对 SigLIP 进行微调。
+本包已含训练完成的索引、图像识别模型和本地推理运行库。首次打开没有绑定的素材来源；在“素材库”选择与索引匹配的本地 NPK 文件夹并绑定，即可复用已有索引，无需重新训练。
 
-预建索引仍需只读访问对应的原始 NPK 素材库；游戏资源不随本包提供。原始资源不会被修改或重新打包。
+索引与本地素材来源分别保存。包内索引初始为未绑定状态，不自动采用开发机器的路径；游戏资源不随本包提供。检索仍需只读访问匹配版本的原始 NPK 素材。
+
+原始资源不会被修改或重新打包。
 
 portable.json 使用相对目录：data/ 为索引和查询缓存，models/siglip2/ 为视觉模型，runtime/ 为 ONNX Runtime 和 DirectML。不要单独移动 EXE 或删除这些配套文件；文字模型和分词器不需要。
 
@@ -130,7 +156,7 @@ Windows 需要已安装的 Microsoft Edge WebView2 Runtime 和支持 DirectML �
 '@ | Set-Content -LiteralPath (Join-Path $staging 'SOURCES.md') -Encoding utf8
 
     $snapshotLog = Join-Path $stageRoot 'snapshot.json'
-    $snapshotOutput = & cargo run --locked --release -p vision-core --example compact_snapshot -- --source $IndexPath --output (Join-Path $staging 'data\compact.sqlite3')
+    $snapshotOutput = & cargo run --locked --release -p vision-core --example compact_snapshot -- --source $IndexPath --output (Join-Path $staging 'data\compact.sqlite3') --unbound
     if ($LASTEXITCODE -ne 0) { throw 'Read-only compact index snapshot failed; the existing delivery was not changed.' }
     $snapshotOutput | Set-Content -LiteralPath $snapshotLog -Encoding utf8
     $snapshot = ($snapshotOutput -join "`n") | ConvertFrom-Json
@@ -150,8 +176,8 @@ Windows 需要已安装的 Microsoft Edge WebView2 Runtime 和支持 DirectML �
     Assert-InDirectory $temporaryArchive $stageRoot
     Assert-InDirectory $archive $releaseRoot
     Compress-Archive -Path (Join-Path $staging '*') -DestinationPath $temporaryArchive -CompressionLevel Optimal
-    # Never overwrite a delivered directory or try to close a running user EXE.
-    Move-Item -LiteralPath $staging -Destination $destination
+    $unpackedBytes = [long]((Get-ChildItem -LiteralPath $staging -File -Recurse -Force | Measure-Object Length -Sum).Sum)
+    Publish-PortableFiles $staging $destination
     Move-Item -LiteralPath $temporaryArchive -Destination $archive -Force
     $executable = Join-Path $destination 'DNFVision.exe'
     $exeHash = (Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -162,14 +188,20 @@ Windows 需要已安装的 Microsoft Edge WebView2 Runtime 和支持 DirectML �
         directory = $destination
         archive = $archive
         checksums = $checksum
-        unpackedBytes = [long]((Get-ChildItem -LiteralPath $destination -File -Recurse -Force | Measure-Object Length -Sum).Sum)
+        unpackedBytes = $unpackedBytes
         archiveBytes = (Get-Item -LiteralPath $archive).Length
         imgCount = $snapshot.img_count
         modelVersion = $snapshot.model_version
     } | ConvertTo-Json | Tee-Object -FilePath (Join-Path $taskRoot 'package-result.json')
+    $packageSucceeded = $true
 } finally {
     Pop-Location
     $env:TEMP = $savedTemp
     $env:TMP = $savedTmp
     $env:CARGO_TARGET_DIR = $savedTarget
+    if ($packageSucceeded -and (Test-Path -LiteralPath $stageRoot)) {
+        Assert-InDirectory $stageRoot $taskRoot
+        Assert-InDirectory $stageRoot $taskBase
+        Remove-Item -LiteralPath $stageRoot -Recurse -Force
+    }
 }

@@ -39,7 +39,8 @@ impl Engine {
           CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS batch_sources(path TEXT PRIMARY KEY,stamp TEXT NOT NULL,model_version TEXT NOT NULL,report TEXT NOT NULL);")?;
         let compact = if directory.join("compact.sqlite3").is_file() {
-            Some(crate::compact::CompactIndex::open(&directory)?)
+            let index = crate::compact::CompactIndex::open(&directory)?;
+            if index.root()?.is_some() { Some(index) } else { None }
         } else {
             None
         };
@@ -98,8 +99,9 @@ impl Engine {
     }
 
     pub fn status(&self) -> AppSnapshot {
+        let compact_bound = self.compact.as_ref().is_some_and(|index| index.source_bound().unwrap_or(false));
         let asset_count = if let Some(index) = &self.compact {
-            index.stats().map(|s| s.img_indexed).unwrap_or(0)
+            if compact_bound { index.stats().map(|s| s.img_indexed).unwrap_or(0) } else { 0 }
         } else {
             self.connection
                 .query_row("SELECT COUNT(*) FROM assets", [], |r| r.get::<_, u64>(0))
@@ -112,18 +114,87 @@ impl Engine {
             .unwrap_or_default();
         if let Some(index) = &self.compact {
             if let Ok(Some(root)) = index.root() {
-                if !library_roots.contains(&root) {
+                if compact_bound && !library_roots.contains(&root) {
                     library_roots.push(root);
+                } else if !compact_bound {
+                    library_roots.retain(|registered| library_path_key(Path::new(registered)) != library_path_key(Path::new(&root)));
                 }
             }
         }
         AppSnapshot {
             asset_count,
             asset_unit: if self.compact.is_some() { "IMG" } else { "帧" }.into(),
+            index_available: self.compact.as_ref().is_some_and(|index| index.index_available().unwrap_or(false)),
+            missing_npks: self.compact.as_ref().and_then(|index| index.missing_npks().ok()).unwrap_or_default(),
+            mismatched_npks: self.compact.as_ref().and_then(|index| index.mismatched_npks().ok()).unwrap_or_default(),
             model: self.model_status(),
             data_dir: path_label(&self.directory),
             library_roots,
         }
+    }
+
+    pub fn bind_library_root(&mut self, path: &Path) -> Result<()> {
+        self.compact.as_mut().context("没有可绑定的现成索引，请先建立素材索引")?.bind_root(path)
+    }
+
+    /// Unbind a reusable compact index, or forget an ordinary source's records.
+    /// Never changes source files or deletes reusable trained features.
+    /// The source may already be missing from disk.
+    pub fn remove_library_root(&mut self, path: &Path) -> Result<()> {
+        let requested = library_path_key(path);
+        let roots = {
+            let mut statement = self.connection.prepare("SELECT path FROM roots")?;
+            let roots = statement.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            roots
+        };
+        let compact_root = self.compact.as_ref().map(|index| index.root()).transpose()?.flatten();
+        let remove_compact = compact_root.as_deref()
+            .is_some_and(|root| library_path_key(Path::new(root)) == requested)
+            && self.compact.as_ref().is_some_and(|index| index.source_bound().unwrap_or(false));
+        let preserve_compact = remove_compact && self.compact.as_ref().unwrap().index_available()?;
+        let matching: Vec<_> = roots.iter()
+            .filter(|root| library_path_key(Path::new(root)) == requested).collect();
+        if matching.is_empty() && !remove_compact {
+            bail!("素材来源不存在或已移除");
+        }
+        let mut retained: Vec<_> = roots.iter()
+            .map(|root| library_path_key(Path::new(root)))
+            .filter(|root| root != &requested).collect();
+        if !remove_compact {
+            if let Some(root) = compact_root {
+                retained.push(library_path_key(Path::new(&root)));
+            }
+        }
+        let indexed = {
+            let mut statement = self.connection.prepare(
+                "SELECT path FROM files UNION SELECT path FROM assets UNION SELECT path FROM batch_sources"
+            )?;
+            let paths = statement.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            paths
+        };
+        let transaction = self.connection.transaction()?;
+        for path in indexed {
+            let key = library_path_key(Path::new(&path));
+            if key.starts_with(&requested) && !retained.iter().any(|root| key.starts_with(root)) {
+                transaction.execute("DELETE FROM assets WHERE path=?", [&path])?;
+                transaction.execute("DELETE FROM files WHERE path=?", [&path])?;
+                transaction.execute("DELETE FROM batch_sources WHERE path=?", [&path])?;
+            }
+        }
+        for root in matching {
+            transaction.execute("DELETE FROM roots WHERE path=?", [root])?;
+        }
+        if remove_compact {
+            if preserve_compact { self.compact.as_mut().unwrap().unbind_root()?; }
+            else { self.compact.as_mut().unwrap().clear_library()?; }
+        }
+        transaction.commit()?;
+        if remove_compact && !preserve_compact {
+            self.compact = None;
+        }
+        Ok(())
     }
 
     fn model_status(&self) -> ModelStatus {
@@ -714,6 +785,7 @@ impl Engine {
 
     pub fn list_assets(&self, limit: usize) -> Result<Vec<Asset>> {
         if let Some(index) = &self.compact {
+            if !index.source_bound()? { return Ok(Vec::new()); }
             return index.list_assets(limit);
         }
         let mut query=self.connection.prepare("SELECT id,path,source,inner_path,frame_index,width,height,thumbnail,tags FROM assets ORDER BY id LIMIT ?")?;
@@ -728,6 +800,7 @@ impl Engine {
             bail!("仅支持图片查询，文字搜索已移除");
         }
         if let Some(index) = &self.compact {
+            if !index.source_bound()? { bail!("请先绑定素材来源，再使用现成索引检索"); }
             return index.search(
                 self.model
                     .as_mut()
@@ -937,6 +1010,14 @@ fn path_label(path: &Path) -> String {
     }
     value.strip_prefix(r"\\?\").unwrap_or(&value).to_owned()
 }
+fn library_path_key(path: &Path) -> PathBuf {
+    let label = path_label(path);
+    if cfg!(windows) {
+        PathBuf::from(label.replace('\\', "/").to_lowercase())
+    } else {
+        PathBuf::from(label)
+    }
+}
 fn preferred_model_directory(
     saved: Option<String>,
     configured: Option<PathBuf>,
@@ -1070,6 +1151,326 @@ mod batch_tests {
             bytes.extend(payload);
         }
         fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn unbound_trained_index_starts_without_sources_or_visible_assets() {
+        let data = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        seed_reusable_index(data.path(), source.path(), false);
+        let mut engine = Engine::open(data.path()).unwrap();
+        assert!(engine.status().library_roots.is_empty());
+        assert_eq!(engine.status().asset_count, 0);
+        assert!(engine.list_assets(10).unwrap().is_empty());
+        let error = engine.search(SearchRequest { kind: "image".into(), image_path: Some("missing.png".into()), limit: 10, color_weight: 0.2 }).unwrap_err();
+        assert!(error.to_string().contains("绑定"));
+    }
+
+    fn seed_reusable_index(data: &Path, source: &Path, bound: bool) {
+        let nested = source.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fixture_npk(&nested.join("test.npk"), &[("sprite/test.img", fixture_img(&[(0x10, 5, [1, 2, 3, 255])]))]);
+        let mut engine = Engine::open(data).unwrap();
+        engine.compact_catalogue_with_options(source,&[],&crate::exclusions::DefaultExclusionRules{official_only:false,..Default::default()},&AtomicBool::new(false),|_|{}).unwrap();
+        drop(engine);
+        let connection = Connection::open(data.join("compact.sqlite3")).unwrap();
+        let quantizer = ProductQuantizer::train(&[vec![1.0; 768]], 64, 1).unwrap();
+        connection.execute("INSERT OR REPLACE INTO meta VALUES('pq_json',?)", [serde_json::to_string(&quantizer).unwrap()]).unwrap();
+        connection.execute("INSERT OR REPLACE INTO meta VALUES('source_bound',?)", [if bound { "1" } else { "0" }]).unwrap();
+        connection.execute("INSERT OR REPLACE INTO meta VALUES('model_version','fixture-model')", []).unwrap();
+        let mut view = Vec::new();
+        view.extend(0u32.to_le_bytes());
+        view.extend(0u64.to_le_bytes());
+        view.extend(0u32.to_le_bytes());
+        view.extend([0u8; 64]);
+        connection.execute("UPDATE imgs SET state=1,views=?,visual_done=1,decoded=1", [view]).unwrap();
+    }
+
+    fn saved_index_features(data: &Path) -> (String, Vec<(i64, i64, Vec<u8>, Vec<u8>)>) {
+        let connection = Connection::open(data.join("compact.sqlite3")).unwrap();
+        let quantizer = connection.query_row("SELECT value FROM meta WHERE key='pq_json'", [], |row| row.get(0)).unwrap();
+        let mut statement = connection.prepare("SELECT id,source,views,fprints FROM imgs ORDER BY id").unwrap();
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        (quantizer, rows)
+    }
+
+    #[test]
+    fn bind_remove_restart_and_rebind_reuse_trained_features_without_rebuilding() {
+        let data = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        seed_reusable_index(data.path(), source.path(), false);
+        let features = saved_index_features(data.path());
+        // Uncatalogued files are irrelevant to a bind; no folder scan is needed.
+        fs::write(source.path().join("uncatalogued-invalid.npk"), b"invalid header").unwrap();
+        let mut engine = Engine::open(data.path()).unwrap();
+        assert!(engine.status().index_available);
+        assert!(engine.status().library_roots.is_empty());
+        engine.bind_library_root(source.path()).unwrap();
+        assert_eq!(engine.status().asset_count, 1);
+        assert_eq!(engine.list_assets(10).unwrap().len(), 1);
+        assert_eq!(engine.status().library_roots, vec![path_label(source.path())]);
+        engine.remove_library_root(source.path()).unwrap();
+        assert!(engine.status().library_roots.is_empty());
+        assert_eq!(engine.status().asset_count, 0);
+        assert!(engine.status().index_available);
+        assert!(engine.compact_stats().unwrap().trained);
+        assert!(engine.remove_library_root(source.path()).is_err());
+        assert_eq!(saved_index_features(data.path()), features);
+        drop(engine);
+
+        let mut engine = Engine::open(data.path()).unwrap();
+        assert!(engine.status().library_roots.is_empty());
+        assert!(engine.list_assets(10).unwrap().is_empty());
+        assert!(engine.status().index_available);
+        engine.bind_library_root(source.path()).unwrap();
+        assert_eq!(engine.list_assets(10).unwrap().len(), 1);
+        assert_eq!(saved_index_features(data.path()), features);
+        engine.remove_library_root(source.path()).unwrap();
+        engine.compact_catalogue(source.path(), &AtomicBool::new(false), |_| {}).unwrap();
+        assert_eq!(engine.status().library_roots.len(), 1);
+        assert_eq!(engine.list_assets(10).unwrap().len(), 1);
+        assert_eq!(saved_index_features(data.path()), features);
+    }
+
+    #[test]
+    fn bind_relocates_changed_versions_with_persisted_warning_and_keeps_saved_features() {
+        let data = tempfile::tempdir().unwrap();
+        let source_parent = tempfile::tempdir().unwrap();
+        let old_root = source_parent.path().join("original");
+        let new_root = source_parent.path().join("relocated");
+        seed_reusable_index(data.path(), &old_root, false);
+        let features = saved_index_features(data.path());
+        fs::rename(&old_root, &new_root).unwrap();
+        let mut engine = Engine::open(data.path()).unwrap();
+        let npk = new_root.join("nested/test.npk");
+        let original = fs::read(&npk).unwrap();
+        let modified = fs::metadata(&npk).unwrap().modified().unwrap();
+        let original_stamp = file_stamp(&npk).unwrap();
+        fs::write(&npk, b"changed source").unwrap();
+        engine.bind_library_root(&new_root).unwrap();
+        assert_eq!(serde_json::to_value(engine.status()).unwrap()["mismatchedNpks"],serde_json::json!(["nested/test.npk"]));
+        assert!(engine.status().missing_npks.is_empty());
+        assert!(engine.list_assets(10).unwrap().is_empty());
+        assert_eq!(saved_index_features(data.path()), features);
+        let connection = Connection::open(data.path().join("compact.sqlite3")).unwrap();
+        let root: String = connection.query_row("SELECT value FROM meta WHERE key='root'", [], |row| row.get(0)).unwrap();
+        assert_eq!(root, path_label(&new_root));
+        assert_eq!(connection.query_row("SELECT stamp FROM sources",[],|row|row.get::<_,String>(0)).unwrap(),original_stamp);
+        drop(connection);
+        drop(engine);
+        let mut engine = Engine::open(data.path()).unwrap();
+        assert_eq!(serde_json::to_value(engine.status()).unwrap()["mismatchedNpks"],serde_json::json!(["nested/test.npk"]));
+        engine.remove_library_root(&new_root).unwrap();
+        assert_eq!(serde_json::to_value(engine.status()).unwrap()["mismatchedNpks"],serde_json::json!([]));
+
+        fs::write(&npk, &original).unwrap();
+        fs::OpenOptions::new().write(true).open(&npk).unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+        engine.bind_library_root(&new_root).unwrap();
+        assert_eq!(engine.status().library_roots, vec![path_label(&new_root)]);
+        assert_eq!(serde_json::to_value(engine.status()).unwrap()["mismatchedNpks"],serde_json::json!([]));
+        let assets = engine.list_assets(10).unwrap();
+        assert_eq!(assets.len(), 1);
+        assert_eq!(library_path_key(Path::new(&assets[0].path)), library_path_key(&npk));
+        assert_eq!(saved_index_features(data.path()), features);
+        assert_eq!(fs::read(&npk).unwrap(), original);
+        let connection = Connection::open(data.path().join("compact.sqlite3")).unwrap();
+        assert_eq!(connection.query_row("SELECT stamp FROM sources",[],|row|row.get::<_,String>(0)).unwrap(),original_stamp);
+        assert_eq!(connection.query_row("SELECT value FROM meta WHERE key='mismatched_source_ids'",[],|row|row.get::<_,String>(0)).unwrap(),"[]");
+    }
+
+    #[test]
+    fn binding_missing_npks_uses_only_new_root_and_restoring_files_clears_persisted_warning() {
+        let data = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let old_root = sources.path().join("old");
+        let new_root = sources.path().join("selected");
+        seed_reusable_index(data.path(), &old_root, false);
+        let present = old_root.join("nested/test.npk");
+        let missing = old_root.join("nested/missing.npk");
+        fs::copy(&present, &missing).unwrap();
+        let connection = Connection::open(data.path().join("compact.sqlite3")).unwrap();
+        connection.execute("INSERT INTO sources(path,stamp,catalogued,img_total) VALUES(?,?,1,1)", params![path_label(&missing),file_stamp(&missing).unwrap()]).unwrap();
+        let id = connection.last_insert_rowid();
+        connection.execute("INSERT INTO imgs(source,entry,frames,version,state,views) SELECT ?,entry,frames,version,state,views FROM imgs LIMIT 1",[id]).unwrap();
+        drop(connection);
+        let features = saved_index_features(data.path());
+        fs::create_dir_all(new_root.join("nested")).unwrap();
+        copy_with_modified_time(&present, &new_root.join("nested/test.npk"));
+        let mut engine = Engine::open(data.path()).unwrap();
+        engine.bind_library_root(&new_root).unwrap();
+        assert_eq!(engine.status().library_roots, vec![path_label(&new_root)]);
+        assert_eq!(serde_json::to_value(engine.status()).unwrap()["missingNpks"], serde_json::json!(["nested/missing.npk"]));
+        assert_eq!(engine.status().asset_count,2);
+        let assets = engine.list_assets(10).unwrap();
+        assert_eq!(assets.len(),1,"the still-present old root must never supply the missing new-root source");
+        assert!(library_path_key(Path::new(&assets[0].path)).starts_with(library_path_key(&new_root)));
+        assert_eq!(saved_index_features(data.path()),features);
+        let connection = Connection::open(data.path().join("compact.sqlite3")).unwrap();
+        assert_eq!(connection.query_row("SELECT value FROM meta WHERE key='source_bound'",[],|row|row.get::<_,String>(0)).unwrap(),"1");
+        let mut statement = connection.prepare("SELECT path FROM sources").unwrap();
+        for path in statement.query_map([],|row|row.get::<_,String>(0)).unwrap() {
+            assert!(library_path_key(Path::new(&path.unwrap())).starts_with(library_path_key(&new_root)));
+        }
+        drop(statement);
+        drop(connection);
+        drop(engine);
+
+        let mut engine = Engine::open(data.path()).unwrap();
+        assert_eq!(serde_json::to_value(engine.status()).unwrap()["missingNpks"], serde_json::json!(["nested/missing.npk"]));
+        copy_with_modified_time(&missing, &new_root.join("nested/missing.npk"));
+        engine.bind_library_root(&new_root).unwrap();
+        assert_eq!(serde_json::to_value(engine.status()).unwrap()["missingNpks"], serde_json::json!([]));
+        assert_eq!(engine.list_assets(10).unwrap().len(),2);
+        assert_eq!(saved_index_features(data.path()),features);
+        let connection = Connection::open(data.path().join("compact.sqlite3")).unwrap();
+        let missing_ids: String = connection.query_row("SELECT value FROM meta WHERE key='missing_source_ids'",[],|row|row.get(0)).unwrap();
+        assert_eq!(missing_ids,"[]","complete rebind must restore every saved source to candidate selection");
+    }
+
+    fn copy_with_modified_time(source: &Path, destination: &Path) {
+        let modified = fs::metadata(source).unwrap().modified().unwrap();
+        fs::copy(source,destination).unwrap();
+        fs::OpenOptions::new().write(true).open(destination).unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+    }
+
+    #[test]
+    fn binding_an_empty_existing_directory_succeeds_and_reports_all_missing_npks() {
+        let data = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        seed_reusable_index(data.path(),source.path(),false);
+        let mut engine = Engine::open(data.path()).unwrap();
+        engine.bind_library_root(empty.path()).unwrap();
+        assert_eq!(engine.status().library_roots,vec![path_label(empty.path())]);
+        assert_eq!(serde_json::to_value(engine.status()).unwrap()["missingNpks"], serde_json::json!(["nested/test.npk"]));
+        assert!(engine.list_assets(10).unwrap().is_empty());
+        assert!(engine.status().index_available);
+        assert!(engine.bind_library_root(&empty.path().join("nonexistent")).is_err());
+        let not_a_directory = empty.path().join("file.npk");
+        fs::write(&not_a_directory,b"not a directory").unwrap();
+        assert!(engine.bind_library_root(&not_a_directory).is_err());
+        engine.remove_library_root(empty.path()).unwrap();
+        assert_eq!(serde_json::to_value(engine.status()).unwrap()["missingNpks"],serde_json::json!([]));
+    }
+
+    #[test]
+    fn old_trained_index_without_binding_metadata_stays_bound() {
+        let data = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        seed_reusable_index(data.path(), source.path(), true);
+        let connection = Connection::open(data.path().join("compact.sqlite3")).unwrap();
+        connection.execute("DELETE FROM meta WHERE key='source_bound'", []).unwrap();
+        drop(connection);
+        let engine = Engine::open(data.path()).unwrap();
+        assert!(engine.status().index_available);
+        assert_eq!(engine.status().library_roots.len(), 1);
+        assert_eq!(engine.list_assets(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rootless_compact_database_does_not_hide_ordinary_library_after_restart() {
+        let data = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]))
+            .save(source.path().join("red.png")).unwrap();
+        let mut engine = Engine::open(data.path()).unwrap();
+        engine.import_folder(source.path(), &AtomicBool::new(false), |_| {}).unwrap();
+        engine.enable_compact().unwrap();
+        drop(engine);
+
+        let engine = Engine::open(data.path()).unwrap();
+        assert_eq!(engine.status().asset_count, 1);
+        assert_eq!(engine.status().asset_unit, "帧");
+        assert_eq!(engine.list_assets(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn remove_library_root_preserves_overlapping_sources_and_never_changes_source_files() {
+        let data = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let parent = sources.path().join("a");
+        let nested = parent.join("nested");
+        let sibling = sources.path().join("ab");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        for (root, color) in [(&parent, [255, 0, 0, 255]), (&nested, [0, 255, 0, 255]), (&sibling, [0, 0, 255, 255])] {
+            RgbaImage::from_pixel(8, 8, image::Rgba(color)).save(root.join("sample.png")).unwrap();
+        }
+        let npk = parent.join("test.npk");
+        fixture_npk(&npk, &[("sprite/test.img", fixture_img(&[(0x10, 5, [1, 2, 3, 255])]))]);
+        let original_npk = fs::read(&npk).unwrap();
+        let mut engine = Engine::open(data.path()).unwrap();
+        for root in [&parent, &nested, &sibling] {
+            engine.import_folder(root, &AtomicBool::new(false), |_| {}).unwrap();
+        }
+        engine.import_npk_batch(&npk, &AtomicBool::new(false), |_| {}).unwrap();
+        assert_eq!(engine.status().asset_count, 4);
+
+        engine.remove_library_root(&parent).unwrap();
+        assert_eq!(engine.status().asset_count, 2);
+        assert_eq!(engine.status().library_roots.len(), 2);
+        assert_eq!(fs::read(&npk).unwrap(), original_npk);
+        let checkpoints: u64 = engine.connection.query_row("SELECT COUNT(*) FROM batch_sources", [], |row| row.get(0)).unwrap();
+        assert_eq!(checkpoints, 0);
+        // Removing a registered source still works after that source is moved off disk.
+        fs::rename(&parent, sources.path().join("moved")).unwrap();
+        engine.remove_library_root(&nested).unwrap();
+        assert_eq!(engine.status().asset_count, 1);
+        assert!(engine.list_assets(10).unwrap()[0].path.contains("ab"));
+        assert!(engine.remove_library_root(&parent).is_err());
+        drop(engine);
+
+        let mut engine = Engine::open(data.path()).unwrap();
+        assert_eq!(engine.status().asset_count, 1);
+        assert_eq!(engine.status().library_roots, vec![path_label(&sibling)]);
+        engine.remove_library_root(&sibling).unwrap();
+        assert!(sibling.join("sample.png").is_file());
+        drop(engine);
+        let engine = Engine::open(data.path()).unwrap();
+        assert!(engine.status().library_roots.is_empty());
+        assert_eq!(engine.status().asset_count, 0);
+    }
+
+    #[test]
+    fn remove_library_root_clears_compact_registration_and_can_catalogue_again() {
+        let data = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let ordinary = tempfile::tempdir().unwrap();
+        RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]))
+            .save(ordinary.path().join("red.png")).unwrap();
+        let npk = source.path().join("sprite_test.npk");
+        fixture_npk(&npk, &[("sprite/test.img", fixture_img(&[(0x10, 5, [1, 2, 3, 255])]))]);
+        let original_npk = fs::read(&npk).unwrap();
+        let mut engine = Engine::open(data.path()).unwrap();
+        engine.import_folder(ordinary.path(), &AtomicBool::new(false), |_| {}).unwrap();
+        engine.compact_catalogue(source.path(), &AtomicBool::new(false), |_| {}).unwrap();
+        assert_eq!(engine.compact_stats().unwrap().img_total, 1);
+
+        engine.remove_library_root(source.path()).unwrap();
+        assert_eq!(engine.status().asset_count, 1);
+        assert_eq!(engine.status().asset_unit, "帧");
+        assert_eq!(engine.status().library_roots, vec![path_label(ordinary.path())]);
+        assert_eq!(fs::read(&npk).unwrap(), original_npk);
+        drop(engine);
+
+        let mut engine = Engine::open(data.path()).unwrap();
+        assert_eq!(engine.list_assets(10).unwrap().len(), 1);
+        assert_eq!(engine.status().library_roots, vec![path_label(ordinary.path())]);
+        let mut cleared = crate::compact::CompactIndex::open(data.path()).unwrap();
+        assert!(cleared.root().unwrap().is_none());
+        assert_eq!(cleared.stats().unwrap().npk_total, 0);
+        assert_eq!(cleared.stats().unwrap().img_total, 0);
+        assert!(!cleared.stats().unwrap().trained);
+        cleared.catalogue(source.path(), &AtomicBool::new(false), |_| {}).unwrap();
+        assert_eq!(cleared.stats().unwrap().img_total, 1);
+        drop(cleared);
+        engine.enable_compact().unwrap();
+        engine.remove_library_root(source.path()).unwrap();
+        engine.compact_catalogue(source.path(), &AtomicBool::new(false), |_| {}).unwrap();
+        assert_eq!(engine.compact_stats().unwrap().img_total, 1);
     }
 
     #[test]

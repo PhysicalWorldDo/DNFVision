@@ -11,7 +11,7 @@ export interface SearchHit {
   colorScore: number | null; semanticScore: number | null;
 }
 export interface SearchResponse { hits: SearchHit[]; elapsedMs: number; engine: string; message: string }
-export interface AppSnapshot { assetCount: number; assetUnit?: 'IMG' | '帧'; model: ModelStatus; dataDir: string; libraryRoots: string[] }
+export interface AppSnapshot { assetCount: number; assetUnit?: 'IMG' | '帧'; indexAvailable?: boolean; missingNpks?: string[]; mismatchedNpks?: string[]; model: ModelStatus; dataDir: string; libraryRoots: string[] }
 export interface ImportProgress { processed: number; total: number; current: string }
 export interface ImportReport { added: number; skipped: number; failed: number; cancelled: boolean; errors: string[] }
 export interface CompactStats {
@@ -28,10 +28,10 @@ export interface JobStatus {
 export interface NpkExclusionItem {
   relativePath: string; imgTotal: number; defaultExcludedImg: number;
   defaultExcluded: boolean; defaultReasons: string[]; error: string | null;
-  avatarNpk: boolean; avatarExcludedImg: number; weaponExcludedImg: number; bothExcludedImg: number;
+  officialNpk: boolean; avatarNpk: boolean; avatarExcludedImg: number; weaponExcludedImg: number; bothExcludedImg: number;
 }
 export interface DefaultExclusionRules {
-  playerAvatar: boolean; playerWeapon: boolean;
+  playerAvatar: boolean; playerWeapon: boolean; officialOnly: boolean;
 }
 export interface NpkExclusionPreview {
   root: string; totalNpk: number; defaultExcludedNpk: number;
@@ -79,6 +79,8 @@ export const api = {
   status: () => call<AppSnapshot>('get_status', 'status'),
   job: () => call<JobStatus>('get_job', 'job'),
   importFolder: (path: string) => call<JobStatus>('import_folder', 'import', { path }),
+  bindSource: (path: string) => call<AppSnapshot>('bind_source', 'sources/bind', { path }),
+  removeSource: (path: string) => call<AppSnapshot>('remove_source', 'sources/remove', { path }),
   startTraining: (path: string, excludedNpks?: string[], defaultRules?: DefaultExclusionRules) => call<JobStatus>('start_training', 'training', { path, ...(excludedNpks === undefined ? {} : { excludedNpks }), ...(defaultRules === undefined ? {} : { defaultRules }) }),
   previewTrainingExclusions: (path: string) => call<NpkExclusionPreview>('preview_training_exclusions', 'training/exclusions', { path }),
   openDownload: (url: string) => call<void>('open_download', 'open-download', { url }),

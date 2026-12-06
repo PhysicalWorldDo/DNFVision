@@ -12,6 +12,7 @@ use walkdir::WalkDir;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DefaultExclusionRules {
+    pub official_only: bool,
     pub player_avatar: bool,
     pub player_weapon: bool,
 }
@@ -19,6 +20,7 @@ pub struct DefaultExclusionRules {
 impl Default for DefaultExclusionRules {
     fn default() -> Self {
         Self {
+            official_only: true,
             player_avatar: true,
             player_weapon: true,
         }
@@ -26,10 +28,20 @@ impl Default for DefaultExclusionRules {
 }
 
 impl DefaultExclusionRules {
+    pub(crate) fn excludes_npk(&self, name:&str) -> bool {
+        let name=name.rsplit(['/', '\\']).next().unwrap_or(name);
+        (self.official_only && !is_official_npk(name)) || (self.player_avatar && is_avatar_npk(name))
+    }
     pub(crate) fn excludes_img(&self, avatar_npk: bool, inner: &str) -> bool {
         let (avatar, weapon) = default_img_exclusion_categories(inner);
         (self.player_avatar && (avatar_npk || avatar)) || (self.player_weapon && weapon)
     }
+}
+
+/// Official package names are exactly sprite.NPK or sprite_*.NPK (ASCII case-insensitive).
+pub fn is_official_npk(name:&str)->bool {
+    let name=name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
+    name=="sprite.npk" || (name.starts_with("sprite_") && name.ends_with(".npk"))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -38,6 +50,8 @@ pub struct NpkExclusionItem {
     pub relative_path: String,
     pub img_total: u64,
     pub avatar_npk: bool,
+    #[serde(default)]
+    pub official_npk: bool,
     pub avatar_excluded_img: u64,
     pub weapon_excluded_img: u64,
     pub both_excluded_img: u64,
@@ -145,20 +159,25 @@ pub fn preview_npk_exclusions_with_rules(
         items: Vec::with_capacity(files.len()),
     };
     for path in files {
-        let named_avatar = is_avatar_npk(&path.file_name().unwrap_or_default().to_string_lossy());
+        let name=path.file_name().unwrap_or_default().to_string_lossy();
+        let named_avatar = is_avatar_npk(&name);
+        let official_npk=is_official_npk(&name);
+        let whole_excluded=rules.excludes_npk(&name);
         let mut item = NpkExclusionItem {
             relative_path: relative_npk_path(&root, &path)?,
             img_total: 0,
             avatar_npk: named_avatar,
+            official_npk,
             avatar_excluded_img: 0,
             weapon_excluded_img: 0,
             both_excluded_img: 0,
             default_excluded_img: 0,
-            default_excluded: rules.player_avatar && named_avatar,
+            default_excluded: whole_excluded,
             default_reasons: Vec::new(),
             error: None,
         };
         let mut reasons = BTreeSet::new();
+        if !official_npk { reasons.insert("非官方NPK".to_owned()); }
         if named_avatar {
             reasons.insert("玩家时装（NPK 命名规则）".to_owned());
         }
@@ -181,7 +200,7 @@ pub fn preview_npk_exclusions_with_rules(
                     if weapon {
                         reasons.insert("玩家武器".to_owned());
                     }
-                    if rules.excludes_img(named_avatar, &entry.inner_path) {
+                    if whole_excluded || rules.excludes_img(named_avatar, &entry.inner_path) {
                         item.default_excluded_img += 1;
                     }
                 }
@@ -199,4 +218,25 @@ pub fn preview_npk_exclusions_with_rules(
         preview.items.push(item);
     }
     Ok(preview)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_package_classifier_uses_only_exact_basename_patterns() {
+        for name in ["sprite.NPK","SPRITE.npk","sprite_monster.NPK","E:/素材/SpRiTe_EfFeCt.NpK",r"E:\素材\sprite_ui.npk"] {assert!(is_official_npk(name),"{name}");}
+        for name in ["%sprite_monster.NPK","!sprite.NPK","spritefoo.NPK","sprite.NPK.bak","sprite_ui.txt","E:/sprite.NPK/patch.npk"] {assert!(!is_official_npk(name),"{name}");}
+    }
+
+    #[test]
+    fn official_only_defaults_on_for_new_and_legacy_rules_json() {
+        let defaults=serde_json::to_value(DefaultExclusionRules::default()).unwrap();
+        assert_eq!(defaults["officialOnly"],true);
+        let legacy:DefaultExclusionRules=serde_json::from_str(r#"{"playerAvatar":false,"playerWeapon":false}"#).unwrap();
+        assert_eq!(serde_json::to_value(legacy).unwrap()["officialOnly"],true);
+        let disabled:DefaultExclusionRules=serde_json::from_str(r#"{"officialOnly":false}"#).unwrap();
+        assert_eq!(serde_json::to_value(disabled).unwrap()["officialOnly"],false);
+    }
 }

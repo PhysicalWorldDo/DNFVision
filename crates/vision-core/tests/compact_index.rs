@@ -9,6 +9,12 @@ use std::{
 };
 use vision_core::compact::CompactIndex;
 
+fn legacy_index(directory: &Path) -> anyhow::Result<CompactIndex> {
+    let index=CompactIndex::open(directory)?;
+    let db=Connection::open(directory.join("compact.sqlite3"))?;
+    db.execute("INSERT OR IGNORE INTO meta VALUES('default_exclusion_rules',?)",[serde_json::to_string(&vision_core::exclusions::DefaultExclusionRules{official_only:false,..Default::default()})?])?;
+    Ok(index)
+}
 fn fixture_directory() -> tempfile::TempDir {
     let temporary = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../.work/compact-img-index-20261201/tmp");
@@ -102,7 +108,7 @@ fn standard_and_content_avatar_packages_and_mixed_img_exclusions_are_counted() {
             ("sprite/character/mage/effect/avatar/a.img", img(3)),
         ],
     );
-    let mut index = CompactIndex::open(&directory.path().join("index")).unwrap();
+    let mut index = legacy_index(&directory.path().join("index")).unwrap();
     let stats = index
         .catalogue(&source, &AtomicBool::new(false), |_| {})
         .unwrap();
@@ -125,7 +131,7 @@ fn cancelled_catalogue_preserves_old_sources_and_replacement_until_complete_scan
     write_npk(&deleted, &[("sprite/test/a.img", img(1))]);
     write_npk(&changed, &[("sprite/test/b.img", img(1))]);
     let data = directory.path().join("index");
-    let mut index = CompactIndex::open(&data).unwrap();
+    let mut index = legacy_index(&data).unwrap();
     index
         .catalogue(&source, &AtomicBool::new(false), |_| {})
         .unwrap();
@@ -165,7 +171,7 @@ fn unchanged_source_stamp_preserves_completed_vectors_and_img_identity() {
         &[("sprite/test/stable.img", img(2))],
     );
     let data = directory.path().join("index");
-    let mut index = CompactIndex::open(&data).unwrap();
+    let mut index = legacy_index(&data).unwrap();
     index
         .catalogue(&source, &AtomicBool::new(false), |_| {})
         .unwrap();
@@ -211,7 +217,7 @@ fn catalogue_retains_exact_npk_entry_ordinal_version_and_frame_count() {
     );
     let original = fs::read(&path).unwrap();
     let data = directory.path().join("index");
-    let mut index = CompactIndex::open(&data).unwrap();
+    let mut index = legacy_index(&data).unwrap();
     index
         .catalogue(&source, &AtomicBool::new(false), |_| {})
         .unwrap();
@@ -307,13 +313,13 @@ fn weapon_scope_migration_removes_old_weapon_rows_and_preserves_completed_views(
     );
     let original = fs::read(&npk).unwrap();
     let data = directory.path().join("index");
-    let mut index = CompactIndex::open(&data).unwrap();
+    let mut index = legacy_index(&data).unwrap();
     index
         .catalogue(&source, &AtomicBool::new(false), |_| {})
         .unwrap();
     drop(index);
     let retained = seed_v2_weapon_rows(&data);
-    let mut index = CompactIndex::open(&data).unwrap();
+    let mut index = legacy_index(&data).unwrap();
     let stats = index
         .catalogue(&source, &AtomicBool::new(false), |_| {})
         .unwrap();
@@ -367,13 +373,13 @@ fn cancelled_weapon_scope_migration_keeps_current_source_and_resumes_without_reb
         ],
     );
     let data = directory.path().join("index");
-    let mut index = CompactIndex::open(&data).unwrap();
+    let mut index = legacy_index(&data).unwrap();
     index
         .catalogue(&source, &AtomicBool::new(false), |_| {})
         .unwrap();
     drop(index);
     let retained = seed_v2_weapon_rows(&data);
-    let mut index = CompactIndex::open(&data).unwrap();
+    let mut index = legacy_index(&data).unwrap();
     let cancel = AtomicBool::new(false);
     let interrupted = index
         .catalogue(&source, &cancel, |_| cancel.store(true, Ordering::Relaxed))

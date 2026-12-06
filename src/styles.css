@@ -246,6 +246,12 @@ input[type=range] { width: 100%; accent-color: white; height: 15px; margin: 0; }
 .form-bottom>span { color: var(--faint); font-size: 11px; line-height: 1.8; }
 .source-section { margin-top: 26px; }
 .source-section>h3 { font-size: 14px; }
+.source-note { margin-top: 10px; color: var(--faint); font-size: 11px; line-height: 1.8; }
+.missing-npk-note { margin-top: 18px; }
+.missing-npk-note .engine-note { margin: 0 0 8px; }
+.missing-npk-note summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+.missing-npk-note ul { max-height: 240px; overflow: auto; padding-left: 20px; color: var(--faint); font-size: 12px; line-height: 1.8; overflow-wrap: anywhere; }
+.remove-source { flex-shrink: 0; white-space: nowrap; }
 .source-list { margin-top: 15px; }
 .source-list>div { display: flex; align-items: center; gap: 10px; padding: 16px 0; border-bottom: 1px solid var(--border); min-width: 0; }
 .source-list>div>svg { color: var(--faint); flex-shrink: 0; }

@@ -63,6 +63,12 @@ pub struct SearchResponse {
 pub struct AppSnapshot {
     pub asset_count: u64,
     pub asset_unit: String,
+    #[serde(default)]
+    pub index_available: bool,
+    #[serde(default)]
+    pub missing_npks: Vec<String>,
+    #[serde(default)]
+    pub mismatched_npks: Vec<String>,
     pub model: ModelStatus,
     pub data_dir: String,
     pub library_roots: Vec<String>,

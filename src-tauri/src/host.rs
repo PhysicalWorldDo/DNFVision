@@ -346,8 +346,11 @@ impl Host {
 
     fn select_training_library(&self, engine: &mut Engine, source: &Path) -> Result<()> {
         let current = engine.status();
-        let Some(root) = compact_root(Path::new(&current.data_dir))? else { return Ok(()); };
-        if source_label(Path::new(&root)) == source_label(source) { return Ok(()); }
+        let root = compact_root(Path::new(&current.data_dir))?;
+        if root.as_deref().is_some_and(|root| source_label(Path::new(root)) == source_label(source))
+            || (root.is_none() && source_label(Path::new(&current.data_dir)) == source_label(&self.data_dir)) {
+            return Ok(());
+        }
         let library_id = if compact_root(&self.data_dir)?.as_deref()
             .is_some_and(|root| source_label(Path::new(root)) == source_label(source)) {
             "base".to_owned()
@@ -405,6 +408,26 @@ impl Host {
         Ok(status)
     }
 
+    pub fn bind_source(&self, path: &Path) -> Result<AppSnapshot> {
+        let _operation = self.operation.lock().map_err(|_| anyhow::anyhow!("任务状态异常，请重启程序。"))?;
+        self.ensure_idle()?;
+        let mut engine = self.engine.lock().map_err(|_| anyhow::anyhow!("识别引擎异常，请重启程序。"))?;
+        engine.bind_library_root(path)?;
+        self.refresh(&engine)?;
+        *self.job.lock().unwrap() = JobStatus::default();
+        Ok(self.status())
+    }
+
+    pub fn remove_source(&self, path: &Path) -> Result<AppSnapshot> {
+        let _operation = self.operation.lock().map_err(|_| anyhow::anyhow!("任务状态异常，请重启程序。"))?;
+        self.ensure_idle()?;
+        let mut engine = self.engine.lock().map_err(|_| anyhow::anyhow!("识别引擎异常，请重启程序。"))?;
+        engine.remove_library_root(path)?;
+        self.refresh(&engine)?;
+        *self.job.lock().unwrap() = JobStatus::default();
+        Ok(self.status())
+    }
+
     pub fn upload(&self, data: &str) -> Result<String> {
         use base64::Engine as _;
         let _operation = self.operation.lock().map_err(|_| anyhow::anyhow!("任务状态异常，请重启程序。"))?;
@@ -436,6 +459,210 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn binding_existing_index_connects_source_without_an_import_or_training_job() {
+        let temporary = tempfile::tempdir().unwrap();
+        let base = temporary.path().join("data");
+        let source = temporary.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        empty_npk(&source.join("empty.NPK"));
+        let original = std::fs::read(source.join("empty.NPK")).unwrap();
+        let mut engine = Engine::open(&base).unwrap();
+        engine.compact_catalogue(&source, &AtomicBool::new(false), |_| {}).unwrap();
+        drop(engine);
+        let db = Connection::open(base.join("compact.sqlite3")).unwrap();
+        db.execute("INSERT OR REPLACE INTO meta VALUES('source_bound','0')", []).unwrap();
+        drop(db);
+        let host = Host::open(&base).unwrap();
+        let snapshot = host.bind_source(&source).unwrap();
+        assert_eq!(snapshot.library_roots.len(), 1);
+        assert!(!host.job().running);
+        assert!(host.job().kind.is_empty());
+        assert!(host.job().report.is_none());
+        assert_eq!(std::fs::read(source.join("empty.NPK")).unwrap(), original);
+        drop(host);
+        assert_eq!(Host::open(&base).unwrap().status().library_roots.len(), 1);
+    }
+
+    #[test]
+    fn source_binding_uses_the_same_busy_gate_as_import_and_training() {
+        let temporary = tempfile::tempdir().unwrap();
+        let host = Host::open(&temporary.path().join("data")).unwrap();
+        host.job.lock().unwrap().running = true;
+        let error = host.bind_source(temporary.path()).unwrap_err().to_string();
+        assert!(error.contains("任务正在运行"));
+        assert!(host.status().library_roots.is_empty());
+    }
+
+    #[test]
+    fn missing_official_npk_is_a_persistent_warning_without_starting_a_job() {
+        let temporary = tempfile::tempdir().unwrap();
+        let base = temporary.path().join("data");
+        let source = temporary.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        empty_npk(&source.join("sprite.NPK"));
+        empty_npk(&source.join("sprite_extra.NPK"));
+        let mut engine = Engine::open(&base).unwrap();
+        engine.compact_catalogue(&source, &AtomicBool::new(false), |_| {}).unwrap();
+        drop(engine);
+        let db = Connection::open(base.join("compact.sqlite3")).unwrap();
+        db.execute("INSERT OR REPLACE INTO meta VALUES('source_bound','0')", []).unwrap();
+        drop(db);
+        let held = temporary.path().join("held.NPK");
+        std::fs::rename(source.join("sprite_extra.NPK"), &held).unwrap();
+        let host = Host::open(&base).unwrap();
+        let snapshot = host.bind_source(&source).unwrap();
+        assert_eq!(snapshot.library_roots.len(), 1);
+        assert_eq!(serde_json::to_value(&snapshot).unwrap()["missingNpks"], serde_json::json!(["sprite_extra.NPK"]));
+        assert!(!host.job().running);
+        assert!(host.job().report.is_none());
+        drop(host);
+        let host = Host::open(&base).unwrap();
+        assert_eq!(serde_json::to_value(host.status()).unwrap()["missingNpks"], serde_json::json!(["sprite_extra.NPK"]));
+        std::fs::rename(held, source.join("sprite_extra.NPK")).unwrap();
+        let complete = host.bind_source(&source).unwrap();
+        assert_eq!(serde_json::to_value(complete).unwrap()["missingNpks"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn mismatched_official_npk_warns_without_blocking_binding_or_replacing_saved_stamp() {
+        let temporary = tempfile::tempdir().unwrap();
+        let base = temporary.path().join("data");
+        let source = temporary.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        empty_npk(&source.join("sprite.NPK"));
+        let changed = source.join("sprite_changed.NPK");
+        empty_npk(&changed);
+        let original = std::fs::read(&changed).unwrap();
+        let mut engine = Engine::open(&base).unwrap();
+        engine.compact_catalogue(&source, &AtomicBool::new(false), |_| {}).unwrap();
+        drop(engine);
+        let db = Connection::open(base.join("compact.sqlite3")).unwrap();
+        let saved_stamp: String = db.query_row("SELECT stamp FROM sources WHERE path LIKE '%sprite_changed.NPK'", [], |row| row.get(0)).unwrap();
+        db.execute("INSERT OR REPLACE INTO meta VALUES('source_bound','0')", []).unwrap();
+        drop(db);
+        let held = temporary.path().join("original.NPK");
+        std::fs::rename(&changed, &held).unwrap();
+        let mut altered = original;
+        altered.push(0);
+        std::fs::write(&changed, altered).unwrap();
+        let host = Host::open(&base).unwrap();
+        let snapshot = host.bind_source(&source).unwrap();
+        assert_eq!(snapshot.library_roots.len(), 1);
+        assert_eq!(serde_json::to_value(snapshot).unwrap()["mismatchedNpks"], serde_json::json!(["sprite_changed.NPK"]));
+        assert!(!host.job().running);
+        assert!(host.job().report.is_none());
+        let db = Connection::open(base.join("compact.sqlite3")).unwrap();
+        let after_stamp: String = db.query_row("SELECT stamp FROM sources WHERE path LIKE '%sprite_changed.NPK'", [], |row| row.get(0)).unwrap();
+        assert_eq!(after_stamp, saved_stamp);
+        drop(db);
+        drop(host);
+        let host = Host::open(&base).unwrap();
+        assert_eq!(serde_json::to_value(host.status()).unwrap()["mismatchedNpks"], serde_json::json!(["sprite_changed.NPK"]));
+        std::fs::remove_file(&changed).unwrap();
+        std::fs::rename(held, changed).unwrap();
+        let complete = host.bind_source(&source).unwrap();
+        assert_eq!(serde_json::to_value(complete).unwrap()["mismatchedNpks"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn removing_source_refreshes_cached_assets_and_stays_removed_after_restart() {
+        let temporary = tempfile::tempdir().unwrap();
+        let base = temporary.path().join("data");
+        let source = temporary.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let image = source.join("sample.png");
+        ImageBuffer::from_pixel(8, 8, Rgba([220u8, 30, 50, 255])).save(&image).unwrap();
+        let original = std::fs::read(&image).unwrap();
+        let mut engine = Engine::open(&base).unwrap();
+        engine.import_folder(&source, &AtomicBool::new(false), |_| {}).unwrap();
+        drop(engine);
+        let host = Host::open(&base).unwrap();
+        assert_eq!(host.status().asset_count, 1);
+        assert_eq!(host.assets(200).len(), 1);
+        let snapshot = host.remove_source(&source.canonicalize().unwrap()).unwrap();
+        assert!(snapshot.library_roots.is_empty());
+        assert_eq!(snapshot.asset_count, 0);
+        assert!(host.assets(200).is_empty());
+        assert_eq!(std::fs::read(&image).unwrap(), original);
+        drop(host);
+        let reopened = Host::open(&base).unwrap();
+        assert!(reopened.status().library_roots.is_empty());
+        assert_eq!(reopened.status().asset_count, 0);
+    }
+
+    #[test]
+    fn source_removal_is_rejected_while_a_job_is_running() {
+        let temporary = tempfile::tempdir().unwrap();
+        let host = Host::open(&temporary.path().join("data")).unwrap();
+        host.job.lock().unwrap().running = true;
+        let before = host.status();
+        assert!(host.remove_source(&temporary.path().join("source")).is_err());
+        assert_eq!(host.status().library_roots, before.library_roots);
+    }
+
+    #[test]
+    fn removing_active_independent_compact_source_keeps_it_removed_on_restart() {
+        let temporary = tempfile::tempdir().unwrap();
+        let base = temporary.path().join("data");
+        let source = temporary.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let source = source.canonicalize().unwrap();
+        let library_id = source_library_id(&source);
+        let independent = libraries_directory(&base).unwrap().join(&library_id);
+        let mut engine = Engine::open(&independent).unwrap();
+        engine.compact_catalogue(&source, &AtomicBool::new(false), |_| {}).unwrap();
+        drop(engine);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("active-library.json"), serde_json::to_vec(&ActiveLibrary { library_id }).unwrap()).unwrap();
+        let host = Host::open(&base).unwrap();
+        assert_eq!(host.status().library_roots.len(), 1);
+        assert!(host.remove_source(&source).unwrap().library_roots.is_empty());
+        drop(host);
+        assert!(Host::open(&base).unwrap().status().library_roots.is_empty());
+    }
+
+    #[test]
+    fn training_after_removing_independent_source_keeps_each_library_bound_to_its_source() {
+        let temporary = tempfile::tempdir().unwrap();
+        let base = temporary.path().join("data");
+        let mut sources = Vec::new();
+        for name in ["base-source", "source-a", "source-b"] {
+            let source = temporary.path().join(name);
+            std::fs::create_dir(&source).unwrap();
+            sources.push(source.canonicalize().unwrap());
+        }
+        let host = Host::open(&base).unwrap();
+        {
+            let mut engine = host.engine.lock().unwrap();
+            host.select_training_library(&mut engine, &sources[0]).unwrap();
+            assert_eq!(PathBuf::from(engine.status().data_dir).canonicalize().unwrap(), base.canonicalize().unwrap());
+            engine.compact_catalogue(&sources[0], &AtomicBool::new(false), |_| {}).unwrap();
+            host.select_training_library(&mut engine, &sources[1]).unwrap();
+            engine.compact_catalogue(&sources[1], &AtomicBool::new(false), |_| {}).unwrap();
+            host.refresh(&engine).unwrap();
+        }
+        let libraries = libraries_directory(&host.data_dir).unwrap();
+        let library_a = libraries.join(source_library_id(&sources[1]));
+        let library_b = libraries.join(source_library_id(&sources[2]));
+        host.remove_source(&sources[1]).unwrap();
+        {
+            let mut engine = host.engine.lock().unwrap();
+            host.select_training_library(&mut engine, &sources[2]).unwrap();
+            assert_eq!(source_label(Path::new(&engine.status().data_dir)), source_label(&library_b));
+            engine.compact_catalogue(&sources[2], &AtomicBool::new(false), |_| {}).unwrap();
+            assert!(compact_root(&library_a).unwrap().is_none());
+            host.select_training_library(&mut engine, &sources[1]).unwrap();
+            engine.compact_catalogue(&sources[1], &AtomicBool::new(false), |_| {}).unwrap();
+            host.refresh(&engine).unwrap();
+        }
+        for (directory, source) in [(&base, &sources[0]), (&library_a, &sources[1]), (&library_b, &sources[2])] {
+            assert_eq!(compact_root(directory).unwrap().as_deref().map(|root| source_label(Path::new(root))), Some(source_label(source)));
+        }
+        drop(host);
+        assert_eq!(source_label(Path::new(&Host::open(&base).unwrap().status().data_dir)), source_label(&library_a));
+    }
+
+    #[test]
     fn saved_custom_exclusions_are_read_without_changing_the_database() {
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().join("compact.sqlite3");
@@ -451,14 +678,20 @@ mod tests {
     #[test]
     fn saved_default_rules_preserve_false_and_missing_rules_stay_enabled() {
         let temporary = tempfile::tempdir().unwrap();
-        assert_eq!(serde_json::to_value(saved_default_exclusion_rules(temporary.path()).unwrap()).unwrap(), serde_json::json!({"playerAvatar":true,"playerWeapon":true}));
+        assert_eq!(serde_json::to_value(saved_default_exclusion_rules(temporary.path()).unwrap()).unwrap(), serde_json::json!({"playerAvatar":true,"playerWeapon":true,"officialOnly":true}));
         let path = temporary.path().join("compact.sqlite3");
         let connection = Connection::open(&path).unwrap();
         connection.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             INSERT INTO meta VALUES('default_exclusion_rules','{\"playerAvatar\":false,\"playerWeapon\":true}');").unwrap();
         drop(connection);
         let before = std::fs::read(&path).unwrap();
-        assert_eq!(serde_json::to_value(saved_default_exclusion_rules(temporary.path()).unwrap()).unwrap(), serde_json::json!({"playerAvatar":false,"playerWeapon":true}));
+        assert_eq!(serde_json::to_value(saved_default_exclusion_rules(temporary.path()).unwrap()).unwrap(), serde_json::json!({"playerAvatar":false,"playerWeapon":true,"officialOnly":true}));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let connection = Connection::open(&path).unwrap();
+        connection.execute("UPDATE meta SET value=? WHERE key='default_exclusion_rules'", [r#"{"playerAvatar":false,"playerWeapon":true,"officialOnly":false}"#]).unwrap();
+        drop(connection);
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(serde_json::to_value(saved_default_exclusion_rules(temporary.path()).unwrap()).unwrap(), serde_json::json!({"playerAvatar":false,"playerWeapon":true,"officialOnly":false}));
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
@@ -484,8 +717,8 @@ mod tests {
         drop(independent);
         let host = Host::open(&base).unwrap();
         let before = host.status().data_dir;
-        assert_eq!(serde_json::to_value(host.default_rules_for_source(&original_source.canonicalize().unwrap()).unwrap()).unwrap(), serde_json::json!({"playerAvatar":false,"playerWeapon":true}));
-        assert_eq!(serde_json::to_value(host.default_rules_for_source(&other_source.canonicalize().unwrap()).unwrap()).unwrap(), serde_json::json!({"playerAvatar":true,"playerWeapon":false}));
+        assert_eq!(serde_json::to_value(host.default_rules_for_source(&original_source.canonicalize().unwrap()).unwrap()).unwrap(), serde_json::json!({"playerAvatar":false,"playerWeapon":true,"officialOnly":true}));
+        assert_eq!(serde_json::to_value(host.default_rules_for_source(&other_source.canonicalize().unwrap()).unwrap()).unwrap(), serde_json::json!({"playerAvatar":true,"playerWeapon":false,"officialOnly":true}));
         assert_eq!(host.status().data_dir, before);
         assert!(!base.join("active-library.json").exists());
     }
@@ -542,19 +775,19 @@ mod tests {
         host.start_training_with_options(source.clone(), Some(vec!["extra.NPK".into()]), Some(avatar_off)).unwrap();
         wait_for_catalogue_attempt(&host);
         let active = PathBuf::from(host.status().data_dir);
-        assert_eq!(serde_json::to_value(saved_default_exclusion_rules(&active).unwrap()).unwrap(), serde_json::json!({"playerAvatar":false,"playerWeapon":true}));
+        assert_eq!(serde_json::to_value(saved_default_exclusion_rules(&active).unwrap()).unwrap(), serde_json::json!({"playerAvatar":false,"playerWeapon":true,"officialOnly":true}));
         assert_eq!(saved_custom_exclusions(&active).unwrap(), vec!["extra.NPK"]);
         host.snapshot.lock().unwrap().model.ready = true;
         host.start_training_with_options(source.clone(), Some(Vec::new()), None).unwrap();
         wait_for_catalogue_attempt(&host);
         assert!(saved_custom_exclusions(&active).unwrap().is_empty());
-        assert_eq!(serde_json::to_value(saved_default_exclusion_rules(&active).unwrap()).unwrap(), serde_json::json!({"playerAvatar":false,"playerWeapon":true}));
+        assert_eq!(serde_json::to_value(saved_default_exclusion_rules(&active).unwrap()).unwrap(), serde_json::json!({"playerAvatar":false,"playerWeapon":true,"officialOnly":true}));
         host.snapshot.lock().unwrap().model.ready = true;
-        let both_off = serde_json::from_value(serde_json::json!({"playerAvatar":false,"playerWeapon":false})).unwrap();
+        let both_off = serde_json::from_value(serde_json::json!({"playerAvatar":false,"playerWeapon":false,"officialOnly":false})).unwrap();
         host.start_training_with_options(source.clone(), None, Some(both_off)).unwrap();
         wait_for_catalogue_attempt(&host);
         assert!(saved_custom_exclusions(&active).unwrap().is_empty());
-        assert_eq!(serde_json::to_value(saved_default_exclusion_rules(&active).unwrap()).unwrap(), serde_json::json!({"playerAvatar":false,"playerWeapon":false}));
+        assert_eq!(serde_json::to_value(saved_default_exclusion_rules(&active).unwrap()).unwrap(), serde_json::json!({"playerAvatar":false,"playerWeapon":false,"officialOnly":false}));
         host.snapshot.lock().unwrap().model.ready = true;
         host.start_training_with_options(source.clone(), Some(vec!["extra.NPK".into()]), None).unwrap();
         wait_for_catalogue_attempt(&host);
@@ -563,7 +796,7 @@ mod tests {
         host.start_training_with_options(source, None, Some(both_on)).unwrap();
         wait_for_catalogue_attempt(&host);
         assert_eq!(saved_custom_exclusions(&active).unwrap(), vec!["extra.NPK"]);
-        assert_eq!(serde_json::to_value(saved_default_exclusion_rules(&active).unwrap()).unwrap(), serde_json::json!({"playerAvatar":true,"playerWeapon":true}));
+        assert_eq!(serde_json::to_value(saved_default_exclusion_rules(&active).unwrap()).unwrap(), serde_json::json!({"playerAvatar":true,"playerWeapon":true,"officialOnly":true}));
     }
 
     #[test]
@@ -622,34 +855,34 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let source = temporary.path().join("source");
         std::fs::create_dir(&source).unwrap();
-        empty_npk(&source.join("extra.NPK"));
-        empty_npk(&source.join("keep.npk"));
-        let original = std::fs::read(source.join("extra.NPK")).unwrap();
+        empty_npk(&source.join("sprite_extra.NPK"));
+        empty_npk(&source.join("sprite_keep.npk"));
+        let original = std::fs::read(source.join("sprite_extra.NPK")).unwrap();
         let base = temporary.path().join("data");
         let mut engine = Engine::open(&base).unwrap();
         engine.compact_catalogue(&source, &AtomicBool::new(false), |_| {}).unwrap();
         drop(engine);
         let connection = Connection::open(base.join("compact.sqlite3")).unwrap();
-        connection.execute("INSERT OR REPLACE INTO meta VALUES('custom_excluded_npks',?)", ["[\"EXTRA.npk\",\"missing.NPK\"]"]).unwrap();
+        connection.execute("INSERT OR REPLACE INTO meta VALUES('custom_excluded_npks',?)", ["[\"SPRITE_EXTRA.npk\",\"missing.NPK\"]"]).unwrap();
         connection.execute("INSERT OR REPLACE INTO meta VALUES('default_exclusion_rules',?)", [r#"{"playerAvatar":false,"playerWeapon":true}"#]).unwrap();
         let host = Host::open(&base).unwrap();
         let active_before = host.status().data_dir;
         let preview = host.preview_training_exclusions(&source).unwrap();
         assert_eq!(preview.preview.total_npk, 2);
         assert_eq!(preview.preview.items.len(), 2);
-        assert_eq!(preview.selected_exclusions, vec!["extra.NPK"]);
+        assert_eq!(preview.selected_exclusions, vec!["sprite_extra.NPK"]);
         let value = serde_json::to_value(preview).unwrap();
         assert_eq!(value["totalNpk"], 2);
-        assert_eq!(value["selectedExclusions"], serde_json::json!(["extra.NPK"]));
-        assert_eq!(value["defaultRules"], serde_json::json!({"playerAvatar":false,"playerWeapon":true}));
+        assert_eq!(value["selectedExclusions"], serde_json::json!(["sprite_extra.NPK"]));
+        assert_eq!(value["defaultRules"], serde_json::json!({"playerAvatar":false,"playerWeapon":true,"officialOnly":true}));
         assert!(value.get("preview").is_none(), "core preview fields must be flattened for IPC/HTTP");
         assert_eq!(host.status().data_dir, active_before);
         assert!(!base.join("active-library.json").exists());
-        assert_eq!(saved_custom_exclusions(&base).unwrap(), vec!["EXTRA.npk", "missing.NPK"]);
-        assert_eq!(serde_json::to_value(saved_default_exclusion_rules(&base).unwrap()).unwrap(), serde_json::json!({"playerAvatar":false,"playerWeapon":true}));
+        assert_eq!(saved_custom_exclusions(&base).unwrap(), vec!["SPRITE_EXTRA.npk", "missing.NPK"]);
+        assert_eq!(serde_json::to_value(saved_default_exclusion_rules(&base).unwrap()).unwrap(), serde_json::json!({"playerAvatar":false,"playerWeapon":true,"officialOnly":true}));
         let applied: u64 = connection.query_row("SELECT count(*) FROM sources WHERE excluded=1", [], |row| row.get(0)).unwrap();
         assert_eq!(applied, 0);
-        assert_eq!(std::fs::read(source.join("extra.NPK")).unwrap(), original);
+        assert_eq!(std::fs::read(source.join("sprite_extra.NPK")).unwrap(), original);
     }
 
     #[test]

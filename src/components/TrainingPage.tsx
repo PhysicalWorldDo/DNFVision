@@ -8,7 +8,7 @@ import NpkExclusionList from './NpkExclusionList';
 import { LatestSearch } from './latest-search';
 
 const number = new Intl.NumberFormat('zh-CN');
-const newLibraryRules: DefaultExclusionRules = { playerAvatar: true, playerWeapon: true };
+const newLibraryRules: DefaultExclusionRules = { playerAvatar: true, playerWeapon: true, officialOnly: true };
 const phases: Record<string, string> = {
   catalog: '清点 NPK / IMG', catalogue: '清点 NPK / IMG', training_samples: '提取训练样本',
   train: '训练检索码本', pq_training: '训练检索码本', build: '生成图像索引',
@@ -80,16 +80,16 @@ export default function TrainingPage({ snapshot, job, path, busy, starting, canc
   const progress = training?.progress;
   const percent = progress?.total ? Math.min(100, progress.processed / progress.total * 100) : 0;
   return <div className="settings-content model-settings training-settings">
-    <div className="section-intro"><div><h2>训练与建库</h2><p>已有预建索引可直接识别；仅在添加自己的 NPK 素材库时使用本页。</p></div></div>
+    <div className="section-intro"><div><h2>训练与建库</h2><p>已有索引只需绑定素材目录即可识别；本页用于增量更新索引或为新目录建库。</p></div></div>
     <section className="settings-panel training-setup">
-      <div className="panel-title"><FolderOpen size={18}/><h3>建立自己的素材索引</h3></div>
-      <p>使用预训练图像模型提取特征并训练检索码本，不微调图像模型。同目录续建，新目录独立建库，保留预建索引。玩家时装和玩家武器按所选规则排除，源文件只读。</p>
+      <div className="panel-title"><FolderOpen size={18}/><h3>建立或更新素材索引</h3></div>
+      <p>未变 IMG 复用已有索引，新增或变化 IMG 才提取特征；删除 IMG 时移除对应索引。同模型已有检索码本继续复用，不微调图像模型。同目录增量续建，新目录独立建库，保留预建索引。玩家时装和玩家武器按所选规则排除，源文件只读。</p>
       <p className="training-hint path-line" title={snapshot?.dataDir}>当前索引：{snapshot?.dataDir || '等待索引状态…'}</p>
       <div className="training-model"><Cpu size={16}/><span>{snapshot?.model.name || '等待识别引擎'}</span><span className={modelReady ? 'ready-text' : ''}>{modelReady ? '已就绪' : '未加载'}</span><button className="text-button" type="button" onClick={onModel}>配置模型</button></div>
       <form onSubmit={event => void submit(event)}>
         <label htmlFor="training-path">NPK 素材根目录</label>
         <div className="path-input-row"><input id="training-path" value={path} onChange={event => onPath(event.target.value)} disabled={busy} spellCheck={false} placeholder="例如 E:\DNF\ImagePacks2"/><button className="secondary-button" type="button" disabled={busy} onClick={onChoose}>浏览</button></div>
-        <div className="form-bottom"><span>同目录续建 · 新目录独立建库 · 索引上限 1 GB · 至少 256 个有效 IMG</span><button className="primary-button" disabled={!path.trim() || !modelReady || busy || previewLoading || !snapshot}>{starting ? <LoaderCircle className="spin" size={16}/> : <Play size={16}/>}<span>{starting ? '正在启动' : training?.cancelled || training?.error ? '继续建库' : '开始建库'}</span></button></div>
+        <div className="form-bottom"><span>IMG 增量更新 · 首次训练码本至少 256 个有效 IMG · 索引上限 1 GB</span><button className="primary-button" disabled={!path.trim() || !modelReady || busy || previewLoading || !snapshot}>{starting ? <LoaderCircle className="spin" size={16}/> : <Play size={16}/>}<span>{starting ? '正在启动' : training?.cancelled || training?.error ? '继续建库' : '开始建库'}</span></button></div>
       </form>
       <NpkExclusionList key={currentPath} preview={currentPlan?.preview || null} selected={currentPlan?.selected || []} rules={effectiveRules} busy={busy} loading={previewLoading} error={previewError} dirty={Boolean(currentPlan?.dirty || currentRuleChoice?.dirty)} canLoad={Boolean(currentPath && snapshot)} onLoad={() => void loadPreview()} onSelect={selected => setPlan(previous => previous?.path === currentPath ? { ...previous, selected, dirty: true } : previous)} onRulesChange={rules => setRuleChoice({ path: currentPath, rules, dirty: true })}/>
       {!modelReady && snapshot && <p className="training-hint">先在识别引擎中加载图像模型，再开始建库。模型下载链接见下方。</p>}
