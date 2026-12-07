@@ -36,7 +36,10 @@ try {
     }
     foreach ($file in @('onnxruntime.dll', 'onnxruntime_providers_shared.dll', 'DirectML.dll')) { [IO.File]::WriteAllText((Join-Path $fixture "inputs\runtime\$file"), 'runtime') }
     foreach ($file in @('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) { [IO.File]::WriteAllText((Join-Path $fixture "inputs\crt\$file"), 'crt') }
-    $arguments = @{ SkipBuild = $true; IndexPath = (Join-Path $fixture 'inputs\index.sqlite3'); ModelDir = (Join-Path $fixture 'inputs\model'); RuntimeDir = (Join-Path $fixture 'inputs\runtime'); CrtDir = (Join-Path $fixture 'inputs\crt') }
+    $buildTarget = Join-Path $fixture '.work\build-target'
+    New-Item -ItemType Directory -Force -Path (Join-Path $buildTarget 'release') | Out-Null
+    Move-Item -LiteralPath (Join-Path $fixture 'target\release\dnf-vision.exe') -Destination (Join-Path $buildTarget 'release\dnf-vision.exe')
+    $arguments = @{ SkipBuild = $true; BuildTargetDir = $buildTarget; IndexPath = (Join-Path $fixture 'inputs\index.sqlite3'); ModelDir = (Join-Path $fixture 'inputs\model'); RuntimeDir = (Join-Path $fixture 'inputs\runtime'); CrtDir = (Join-Path $fixture 'inputs\crt') }
     & (Join-Path $fixture 'scripts\package.ps1') @arguments | Out-Null
     $release = Join-Path $fixture 'release'
     Assert-True (Test-Path -LiteralPath (Join-Path $release 'DNFVision.exe') -PathType Leaf) 'EXE must be published directly in the fixed release root.'
@@ -46,7 +49,7 @@ try {
     Assert-True (Test-Path -LiteralPath (Join-Path $release 'DNFVision-win-x64.sha256') -PathType Leaf) 'Checksum filename must remain fixed.'
 
     foreach ($file in @('compact.sqlite3', 'compact.sqlite3-wal', 'library.sqlite3', 'active-library.json')) { [IO.File]::WriteAllText((Join-Path $release "data\$file"), "user-$file") }
-    [IO.File]::WriteAllText((Join-Path $fixture 'target\release\dnf-vision.exe'), 'updated-executable')
+    [IO.File]::WriteAllText((Join-Path $buildTarget 'release\dnf-vision.exe'), 'updated-executable')
     & (Join-Path $fixture 'scripts\package.ps1') @arguments | Out-Null
     foreach ($file in @('compact.sqlite3', 'compact.sqlite3-wal', 'library.sqlite3', 'active-library.json')) {
         Assert-True ((Get-Content -LiteralPath (Join-Path $release "data\$file") -Raw) -eq "user-$file") "Update overwrote user data: $file"

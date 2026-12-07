@@ -1,12 +1,15 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [string]$PackageResult
+    [string]$PackageResult,
+    [string]$WorkDir
 )
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$taskRoot = Join-Path $projectRoot '.work\release-consolidation'
+$taskBase = Join-Path $projectRoot '.work\release-consolidation'
+$taskRoot = if ($WorkDir) { [IO.Path]::GetFullPath($WorkDir) } else { $taskBase }
+if (-not $taskRoot.Equals($taskBase, [StringComparison]::OrdinalIgnoreCase) -and -not $taskRoot.StartsWith($taskBase.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'Validation work directory leaves the release task directory.' }
 $testRoot = Join-Path $taskRoot 'validation'
 $extracted = Join-Path $testRoot ('extracted-' + [Guid]::NewGuid().ToString('N'))
 function Assert-ExtractionPath([string]$Path) {
@@ -46,7 +49,7 @@ try {
     if ($process.ExitCode -ne 0) { throw "Packaged executable smoke test failed: $($process.ExitCode); $(Get-Content -LiteralPath $stderr -Raw)" }
     $snapshot = Get-Content -LiteralPath (Join-Path $extracted '.work\desktop-smoke.json') -Raw -Encoding utf8 | ConvertFrom-Json
     if ($snapshot.assetCount -ne 0 -or @($snapshot.libraryRoots).Count -ne 0 -or $snapshot.indexAvailable -ne $true) { throw 'First launch must preserve the available index with no bound sources or searchable assets.' }
-    [ordered]@{ passed = $true; validation = 'fresh-unbound-zip'; directory = $result.directory; archive = $result.archive; imgCount = $inventory.imgCount; modelVersion = $inventory.modelVersion; assetCount = $snapshot.assetCount; libraryRoots = @($snapshot.libraryRoots); indexAvailable = $snapshot.indexAvailable } | ConvertTo-Json
+    [ordered]@{ passed = $true; validation = 'fresh-unbound-zip'; version = $inventory.version; directory = $result.directory; archive = $result.archive; imgCount = $inventory.imgCount; modelVersion = $inventory.modelVersion; assetCount = $snapshot.assetCount; libraryRoots = @($snapshot.libraryRoots); indexAvailable = $snapshot.indexAvailable; model = $snapshot.model } | ConvertTo-Json
 } finally {
     foreach ($name in $savedEnvironment.Keys) {
         if ($null -eq $savedEnvironment[$name]) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }

@@ -7,6 +7,7 @@ pub mod pq;
 pub use pq::ProductQuantizer;
 pub mod compact;
 pub mod exclusions;
+pub mod source_identity;
 #[cfg(test)]
 mod quantization_eval;
 pub mod visual;
@@ -69,6 +70,8 @@ pub struct AppSnapshot {
     pub missing_npks: Vec<String>,
     #[serde(default)]
     pub mismatched_npks: Vec<String>,
+    #[serde(default)]
+    pub unverified_npks: Vec<String>,
     pub model: ModelStatus,
     pub data_dir: String,
     pub library_roots: Vec<String>,

@@ -11,7 +11,7 @@ export interface SearchHit {
   colorScore: number | null; semanticScore: number | null;
 }
 export interface SearchResponse { hits: SearchHit[]; elapsedMs: number; engine: string; message: string }
-export interface AppSnapshot { assetCount: number; assetUnit?: 'IMG' | '帧'; indexAvailable?: boolean; missingNpks?: string[]; mismatchedNpks?: string[]; model: ModelStatus; dataDir: string; libraryRoots: string[] }
+export interface AppSnapshot { assetCount: number; assetUnit?: 'IMG' | '帧'; indexAvailable?: boolean; missingNpks?: string[]; mismatchedNpks?: string[]; unverifiedNpks?: string[]; model: ModelStatus; dataDir: string; libraryRoots: string[] }
 export interface ImportProgress { processed: number; total: number; current: string }
 export interface ImportReport { added: number; skipped: number; failed: number; cancelled: boolean; errors: string[] }
 export interface CompactStats {

@@ -565,6 +565,44 @@ mod tests {
     }
 
     #[test]
+    fn binding_ignores_npk_file_time_when_content_is_unchanged() {
+        let temporary = tempfile::tempdir().unwrap();
+        let base = temporary.path().join("data");
+        let source = temporary.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let npk = source.join("sprite.NPK");
+        empty_npk(&npk);
+        let mut engine = Engine::open(&base).unwrap();
+        engine.compact_catalogue(&source, &AtomicBool::new(false), |_| {}).unwrap();
+        drop(engine);
+        std::fs::File::options().write(true).open(&npk).unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1))).unwrap();
+        let host = Host::open(&base).unwrap();
+        let snapshot = serde_json::to_value(host.bind_source(&source).unwrap()).unwrap();
+        assert_eq!(snapshot["mismatchedNpks"], serde_json::json!([]));
+        assert_eq!(snapshot["unverifiedNpks"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn binding_reports_legacy_npk_identity_without_claiming_content_changed() {
+        let temporary = tempfile::tempdir().unwrap();
+        let base = temporary.path().join("data");
+        let source = temporary.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        empty_npk(&source.join("sprite.NPK"));
+        let mut engine = Engine::open(&base).unwrap();
+        engine.compact_catalogue(&source, &AtomicBool::new(false), |_| {}).unwrap();
+        drop(engine);
+        let db = Connection::open(base.join("compact.sqlite3")).unwrap();
+        db.execute("UPDATE sources SET stamp='51:1234567890'", []).unwrap();
+        drop(db);
+        let host = Host::open(&base).unwrap();
+        let snapshot = serde_json::to_value(host.bind_source(&source).unwrap()).unwrap();
+        assert_eq!(snapshot["mismatchedNpks"], serde_json::json!([]));
+        assert_eq!(snapshot["unverifiedNpks"], serde_json::json!(["sprite.NPK"]));
+    }
+
+    #[test]
     fn removing_source_refreshes_cached_assets_and_stays_removed_after_restart() {
         let temporary = tempfile::tempdir().unwrap();
         let base = temporary.path().join("data");

@@ -2,6 +2,7 @@
 param(
     [switch]$SkipBuild,
     [string]$WorkDir,
+    [string]$BuildTargetDir,
     [string]$IndexPath,
     [string]$ModelDir,
     [string]$RuntimeDir,
@@ -13,6 +14,8 @@ $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $taskBase = Join-Path $projectRoot '.work\release-consolidation'
 $taskRoot = if ($WorkDir) { [IO.Path]::GetFullPath($WorkDir) } else { $taskBase }
 $taskTemp = Join-Path $taskRoot 'tmp'
+if (-not $BuildTargetDir) { $BuildTargetDir = Join-Path $projectRoot 'target' }
+$BuildTargetDir = [IO.Path]::GetFullPath($BuildTargetDir)
 $releaseRoot = Join-Path $projectRoot 'release'
 $priorTask = Join-Path $projectRoot '.work\compact-img-index-20261201'
 if (-not $IndexPath) { $IndexPath = Join-Path $priorTask 'index-fp16\compact.sqlite3' }
@@ -88,14 +91,14 @@ $packageSucceeded = $false
 try {
     $env:TEMP = $taskTemp
     $env:TMP = $taskTemp
-    $env:CARGO_TARGET_DIR = Join-Path $projectRoot 'target'
+    $env:CARGO_TARGET_DIR = $BuildTargetDir
     if (-not $SkipBuild) {
         & (Join-Path $PSScriptRoot 'build-desktop.ps1') -Release
         if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed.' }
         $env:TEMP = $taskTemp
         $env:TMP = $taskTemp
     }
-    $compiled = Join-Path $projectRoot 'target\release\dnf-vision.exe'
+    $compiled = Join-Path $BuildTargetDir 'release\dnf-vision.exe'
     Require-File $compiled
     New-Item -ItemType Directory -Path (Join-Path $staging 'data'), (Join-Path $staging 'models\siglip2'), (Join-Path $staging 'runtime') -Force | Out-Null
     Copy-Item -LiteralPath $compiled -Destination (Join-Path $staging 'DNFVision.exe')

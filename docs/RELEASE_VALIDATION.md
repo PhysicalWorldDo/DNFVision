@@ -1,4 +1,21 @@
-# v1.0.0 发布验收
+# v1.0.1 发布验收
+
+版本：1.0.1，Windows x64，2026-12-07。发布说明见 [v1.0.1](RELEASE_NOTES_v1.0.1.md)。
+
+- Cargo workspace、npm、Tauri、工具描述和界面版本统一为 1.0.1。
+- `cargo test --locked -p vision-core -p dnf-resource -p dnf-vision-app --features dnf-vision-app/dev-server`：项目单元、集成与 HTTP 契约共 180 项通过，7 项外部资源或模型测试按既有标记忽略。发行基准工具另有 4 项回归通过，`compact_verify` 和 `compact_eval` 示例测试共 5 项通过。前端 38 项测试、TypeScript 与生产前端构建通过。
+- Codex 内置浏览器连接真实 Rust 后端，在隔离合成素材中验证：仅改变 NPK 修改时间绑定无版本警告；同大小内容变化显示不匹配并保留未变化的 IMG；旧索引缺摘要时独立提示，并可展开文件清单。该验证不代表新的模型识别率评测。
+- 旧 `size:mtime` 身份不会从用户首次绑定的文件无条件学习为原始基准。旧时间警告在重启后重分类为缺少校验信息，重新清点补齐大小与完整 SHA-256，兼容 IMG 的已有特征保持不变。
+- 在独立未绑定发行快照中，以原建库参考目录核验 16,448 个 NPK（44,383,490,216 字节），每包完整 SHA-256 前后两次一致，166,420 条 IMG 身份全部匹配。原始资源只读；快照的 `imgs`、`img_identity`、模型身份和 PQ 元数据与原索引逐字段一致，全部来源已保存内容摘要。
+- 1.0.1 原生 release 构建通过，EXE 文件版本与产品版本均为 1.0.1。生产前端已在 Codex 内置浏览器连接真实 Rust 后端确认 v1.0.1 与旧索引提示、文件清单展开正常，控制台无错误。打包布局回归通过，支持任务目录中的构建产物，并保持固定入口、用户数据保留及 EXE 占用拒绝覆盖行为。
+- 全工作区测试仍受 vendored `oozextract` 缺少 `test_log` 阻挡；严格 Clippy 仍有已有的参数数量、类型复杂度等告警，本次未夹带相关重构。
+
+- 正式 ZIP 解压副本自检通过：版本 1.0.1、来源为空、素材数为 0、预建索引可用，实际 FP16 / DirectML 图像模型加载成功。固定 `release/data/` 更新前后逐文件 SHA-256 完全一致；本次打包暂存和解压验证副本已清理。
+- 正式 `DNFVision-win-x64.zip` 为 313,925,336 字节，SHA-256：`5dbc115b381d7171a9e70acde15ecbcc30afa7ff7e9ceb9ede4d519279e3fd1c`。EXE SHA-256：`54375a579dd3555cf5d9bd9b864bc19d3fff03827949c69ef455aea9b6b317b2`。
+
+发布入口：[GitHub v1.0.1](https://github.com/PhysicalWorldDo/DNFVision/releases/tag/v1.0.1)、[CNB Releases](https://cnb.cool/PhysicalWorldDo/DNFVision/-/releases)。
+
+## v1.0.0 历史验收
 
 版本：1.0.0，Windows x64，2026-12-06。
 

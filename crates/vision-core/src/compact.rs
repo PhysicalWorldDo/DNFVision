@@ -1,5 +1,6 @@
 //! IMG-level compact semantic index. Source resources are always read-only.
 use crate::exclusions::{DefaultExclusionRules,is_official_npk};
+use crate::source_identity::{content_stamp_size, file_stamp as stamp};
 use crate::{model::Siglip, pq::ProductQuantizer, *};
 use anyhow::{anyhow, bail, Context, Result};
 use dnf_resource::{Img, NpkArchive};
@@ -14,7 +15,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{atomic::{AtomicBool, Ordering}, Arc},
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use walkdir::WalkDir;
 
@@ -86,24 +87,23 @@ pub struct ImgIdentityCaptureReport {
 struct SourceArchiveCache {
     path: String,
     current_stamp: Option<String>,
+    content_checked: bool,
     expected_stamp: String,
     archive: Option<Arc<NpkArchive>>,
-    mapped: HashMap<i64, Option<usize>>,
+    mapped: HashMap<i64, Option<ResolvedImg>>,
 }
 
+#[derive(Clone)]
 struct ResolvedImg {
     path: String,
-    current_stamp: String,
     archive: Arc<NpkArchive>,
     entry: usize,
+    payload_sha256: Vec<u8>,
 }
 
 impl ResolvedImg {
     fn read(&self) -> Option<Img> {
-        if stamp(Path::new(&self.path)).ok().as_deref() != Some(&self.current_stamp) { return None; }
-        let img = self.archive.read_img(self.archive.entries().get(self.entry)?).ok()?;
-        if stamp(Path::new(&self.path)).ok().as_deref() != Some(&self.current_stamp) { return None; }
-        Some(img)
+        self.archive.read_img_verified(self.archive.entries().get(self.entry)?, &self.payload_sha256).ok()
     }
     fn inner_path(&self) -> &str { &self.archive.entries()[self.entry].inner_path }
 }
@@ -127,7 +127,7 @@ fn payload_digest(file: &mut fs::File, entry: &dnf_resource::NpkEntry) -> Result
 fn inner_key(path: &str) -> String { path.replace('\\', "/").to_ascii_lowercase() }
 
 fn clear_source_warnings(db:&Connection,source:i64,relative:&str)->Result<()> {
-    for key in ["missing_npks","mismatched_npks"] {
+    for key in ["missing_npks","mismatched_npks","unverified_npks"] {
         let stored:Option<String>=db.query_row("SELECT value FROM meta WHERE key=?",[key],|row|row.get(0)).optional()?;
         if let Some(stored)=stored {
             let mut names:Vec<String>=serde_json::from_str(&stored)?;
@@ -135,7 +135,7 @@ fn clear_source_warnings(db:&Connection,source:i64,relative:&str)->Result<()> {
             db.execute("UPDATE meta SET value=? WHERE key=?",params![serde_json::to_string(&names)?,key])?;
         }
     }
-    for key in ["missing_source_ids","mismatched_source_ids"] {
+    for key in ["missing_source_ids","mismatched_source_ids","unverified_source_ids"] {
         let stored:Option<String>=db.query_row("SELECT value FROM meta WHERE key=?",[key],|row|row.get(0)).optional()?;
         if let Some(stored)=stored {
             let mut ids:Vec<i64>=serde_json::from_str(&stored)?;ids.retain(|id|*id!=source);
@@ -209,14 +209,6 @@ pub(crate) fn default_img_exclusion_categories(inner: &str) -> (bool, bool) {
     (avatar, weapon || new_weapon_icon || common_weapon_avatar)
 }
 
-fn stamp(path: &Path) -> Result<String> {
-    let m = fs::metadata(path)?;
-    Ok(format!(
-        "{}:{}",
-        m.len(),
-        m.modified()?.duration_since(UNIX_EPOCH)?.as_nanos()
-    ))
-}
 fn label(path: &Path) -> String {
     path.to_string_lossy()
         .strip_prefix(r"\\?\")
@@ -465,12 +457,45 @@ impl CompactIndex {
             )?;
             transaction.commit()?;
         }
-        Ok(Self {
+        let mut index=Self {
             db,
             directory: directory.to_owned(),
             pq,
             source_cache: RefCell::new(HashMap::new()),
-        })
+        };
+        index.reclassify_legacy_warnings()?;
+        Ok(index)
+    }
+    fn reclassify_legacy_warnings(&mut self) -> Result<()> {
+        let Some(root)=self.root()? else{return Ok(());};
+        let sources={let mut query=self.db.prepare("SELECT id,path,stamp FROM sources")?;
+            let rows=query.query_map([],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;rows};
+        let legacy:HashSet<_>=sources.iter().filter(|(_,_,stamp)|content_stamp_size(stamp).is_none()).map(|(id,_,_)|*id).collect();
+        if legacy.is_empty(){return Ok(());}
+        let ids=|key|->Result<HashSet<i64>>{Ok(self.meta(key)?.map(|json|serde_json::from_str(&json)).transpose()?.unwrap_or_default())};
+        let missing=ids("missing_source_ids")?;
+        let mismatched=ids("mismatched_source_ids")?;
+        let mut unverified_paths=Vec::new();let mut unverified_ids=Vec::new();
+        let mut mismatched_paths=Vec::new();let mut mismatched_ids=Vec::new();
+        for (id,path,_) in sources {
+            if missing.contains(&id){continue;}
+            let display=crate::exclusions::relative_npk_path(Path::new(&root),Path::new(&path)).unwrap_or(path);
+            if legacy.contains(&id) {
+                unverified_paths.push(display);
+                unverified_ids.push(id);
+            } else if mismatched.contains(&id) {
+                mismatched_paths.push(display);
+                mismatched_ids.push(id);
+            }
+        }
+        unverified_paths.sort();mismatched_paths.sort();
+        let transaction=self.db.transaction()?;
+        for (key,json) in [("unverified_npks",serde_json::to_string(&unverified_paths)?),("unverified_source_ids",serde_json::to_string(&unverified_ids)?),
+            ("mismatched_npks",serde_json::to_string(&mismatched_paths)?),("mismatched_source_ids",serde_json::to_string(&mismatched_ids)?)] {
+            transaction.execute("INSERT OR REPLACE INTO meta VALUES(?,?)",params![key,json])?;
+        }
+        transaction.commit()?;
+        Ok(())
     }
     fn meta(&self, key: &str) -> Result<Option<String>> {
         Ok(self
@@ -538,41 +563,51 @@ impl CompactIndex {
 
     fn resolve_img(
         &self,id:i64,source:i64,path:&str,expected:&str,old_entry:usize,
-        stamps:&mut HashMap<i64,Option<String>>,
+        checked:&mut HashSet<i64>,
     ) -> Result<Option<ResolvedImg>> {
-        let current=stamps.entry(source).or_insert_with(||stamp(Path::new(path)).ok()).clone();
         let mut cache=self.source_cache.borrow_mut();
-        let refresh=cache.get(&source).is_none_or(|cached|cached.path!=path || cached.current_stamp!=current || cached.expected_stamp!=expected);
+        // A directory/mapping is reused only within this operation. Neither file
+        // time nor a previous query can certify the current payload's identity.
+        let refresh=checked.insert(source) || cache.get(&source).is_none_or(|cached|cached.path!=path || cached.expected_stamp!=expected);
         if refresh {
-            cache.insert(source,SourceArchiveCache{path:path.into(),current_stamp:current.clone(),expected_stamp:expected.into(),archive:current.as_ref().and_then(|_|NpkArchive::open(path).ok()).map(Arc::new),mapped:HashMap::new()});
+            cache.insert(source,SourceArchiveCache{path:path.into(),current_stamp:None,content_checked:false,expected_stamp:expected.into(),archive:NpkArchive::open(path).ok().map(Arc::new),mapped:HashMap::new()});
         }
         let cached=cache.get_mut(&source).unwrap();
-        let (Some(current),Some(archive))=(&cached.current_stamp,&cached.archive) else{return Ok(None);};
-        let entry=if current==expected {
-            archive.entries().get(old_entry).map(|_|old_entry)
-        } else if let Some(mapped)=cached.mapped.get(&id) { *mapped }
-        else {
-            let identity:Option<(String,u64,Vec<u8>)>=self.db.query_row("SELECT inner_path,payload_bytes,sha256 FROM img_identity WHERE img=?",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
-            let mut found=None;
-            if let Some((name,bytes,digest))=identity {
-                if digest.len()==32 {
-                    if let Ok(mut file)=fs::File::open(path) {
-                        for (ordinal,item) in archive.entries().iter().enumerate().filter(|(_,item)|item.size==bytes && inner_key(&item.inner_path)==inner_key(&name)) {
-                            if payload_digest(&mut file,item).ok().as_ref()==Some(&digest) {found=Some(ordinal);break;}
-                        }
+        let Some(archive)=&cached.archive else{return Ok(None);};
+        if let Some(mapped)=cached.mapped.get(&id) {return Ok(mapped.clone());}
+        let identity:Option<(String,u64,Vec<u8>)>=self.db.query_row("SELECT inner_path,payload_bytes,sha256 FROM img_identity WHERE img=?",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
+        let mut found=None;
+        if let Some((name,bytes,digest))=identity {
+            if digest.len()==32 {
+                if let Ok(mut file)=fs::File::open(path) {
+                    for (ordinal,item) in archive.entries().iter().enumerate().filter(|(_,item)|item.size==bytes && inner_key(&item.inner_path)==inner_key(&name)) {
+                        if payload_digest(&mut file,item).ok().as_ref()==Some(&digest) {found=Some((ordinal,digest));break;}
                     }
                 }
             }
-            if stamp(Path::new(path)).ok().as_deref()!=Some(current) {found=None;}
-            cached.mapped.insert(id,found);
-            found
-        };
-        Ok(entry.map(|entry|ResolvedImg{path:path.into(),current_stamp:current.clone(),archive:Arc::clone(archive),entry}))
+        } else {
+            // Older/manual indexes may lack an IMG digest. Only a verified
+            // whole-file content identity can authorize their saved ordinal.
+            if !cached.content_checked {
+                cached.current_stamp=stamp(Path::new(path)).ok();
+                cached.content_checked=true;
+            }
+            if cached.current_stamp.as_deref()==Some(expected) {
+                if let Some(item)=archive.entries().get(old_entry) {
+                    if let Ok(mut file)=fs::File::open(path) {
+                        if let Ok(digest)=payload_digest(&mut file,item) {found=Some((old_entry,digest));}
+                    }
+                }
+            }
+        }
+        let resolved=found.map(|(entry,payload_sha256)|ResolvedImg{path:path.into(),archive:Arc::clone(archive),entry,payload_sha256});
+        cached.mapped.insert(id,resolved.clone());
+        Ok(resolved)
     }
-    fn resolve_candidate(&self,id:i64,stamps:&mut HashMap<i64,Option<String>>) -> Result<Option<ResolvedImg>> {
+    fn resolve_candidate(&self,id:i64,checked:&mut HashSet<i64>) -> Result<Option<ResolvedImg>> {
         let context:Option<(i64,String,String,usize)>=self.db.query_row("SELECT i.source,s.path,s.stamp,i.entry FROM imgs i JOIN sources s ON s.id=i.source WHERE i.id=?",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional()?;
         let Some((source,path,expected,entry))=context else{return Ok(None);};
-        self.resolve_img(id,source,&path,&expected,entry,stamps)
+        self.resolve_img(id,source,&path,&expected,entry,checked)
     }
     pub fn source_bound(&self) -> Result<bool> {
         Ok(self.root()?.is_some() && self.meta("source_bound")?.as_deref() != Some("0"))
@@ -587,6 +622,11 @@ impl CompactIndex {
         self.meta("mismatched_npks")?.map(|json| serde_json::from_str(&json).context("已保存的版本不匹配 NPK 清单无效"))
             .unwrap_or_else(|| Ok(Vec::new()))
     }
+    pub fn unverified_npks(&self) -> Result<Vec<String>> {
+        if !self.source_bound()? { return Ok(Vec::new()); }
+        self.meta("unverified_npks")?.map(|json| serde_json::from_str(&json).context("已保存的待校验 NPK 清单无效"))
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
     pub fn index_available(&self) -> Result<bool> {
         Ok(self.root()?.is_some() && self.pq.is_some() && self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM imgs WHERE state=1 OR length(fprints)>0)", [], |row| row.get::<_, bool>(0)
@@ -596,8 +636,8 @@ impl CompactIndex {
         self.db.execute("INSERT OR REPLACE INTO meta VALUES('source_bound','0')", [])?;
         Ok(())
     }
-    /// Reuse saved features by validating only the indexed NPK paths and stamps.
-    /// Folder scanning, archive decoding and model work are deliberately absent.
+    /// Reuse saved features after checking indexed paths, sizes and full SHA-256.
+    /// Legacy metadata stamps remain unverified until explicitly recatalogued.
     pub(crate) fn bind_root(&mut self, root: &Path) -> Result<()> {
         let previous = self.root()?.context("没有可绑定的现成索引，请先建立素材索引")?;
         let root = root.canonicalize().context("素材来源目录不存在")?;
@@ -613,6 +653,8 @@ impl CompactIndex {
         let mut missing_ids = Vec::new();
         let mut mismatched = Vec::new();
         let mut mismatched_ids = Vec::new();
+        let mut unverified = Vec::new();
+        let mut unverified_ids = Vec::new();
         for (id, path, expected) in sources {
             let relative = crate::exclusions::relative_npk_path(Path::new(&previous), Path::new(&path))?;
             if !Path::new(&relative).components().all(|part| matches!(part, std::path::Component::Normal(_))) {
@@ -630,9 +672,15 @@ impl CompactIndex {
                 Err(error) => return Err(error).with_context(|| format!("无法读取素材来源 NPK：{relative}")),
             };
             if !target.starts_with(&root) { bail!("NPK 位于素材来源目录之外：{relative}"); }
-            if stamp(&target)? != expected {
-                mismatched.push(relative);
-                mismatched_ids.push(id);
+            let expected_size=content_stamp_size(&expected);
+            if let Some(bytes)=expected_size {
+                if fs::metadata(&target)?.len()!=bytes || stamp(&target)? != expected {
+                    mismatched.push(relative);
+                    mismatched_ids.push(id);
+                }
+            } else {
+                unverified.push(relative);
+                unverified_ids.push(id);
             }
             mapped.push((id, label(&target)));
         }
@@ -648,6 +696,9 @@ impl CompactIndex {
         mismatched.sort();
         transaction.execute("INSERT OR REPLACE INTO meta VALUES('mismatched_npks',?)", [serde_json::to_string(&mismatched)?])?;
         transaction.execute("INSERT OR REPLACE INTO meta VALUES('mismatched_source_ids',?)", [serde_json::to_string(&mismatched_ids)?])?;
+        unverified.sort();
+        transaction.execute("INSERT OR REPLACE INTO meta VALUES('unverified_npks',?)", [serde_json::to_string(&unverified)?])?;
+        transaction.execute("INSERT OR REPLACE INTO meta VALUES('unverified_source_ids',?)", [serde_json::to_string(&unverified_ids)?])?;
         transaction.commit()?;
         self.source_cache.get_mut().clear();
         Ok(())
@@ -953,7 +1004,7 @@ impl CompactIndex {
         let scope_changed = self.meta("scope")?.as_deref() != Some(SCOPE);
         let files = crate::exclusions::npk_paths(&root)?;
         let mut warned_sources=HashSet::<i64>::new();
-        for key in ["missing_source_ids","mismatched_source_ids"] {
+        for key in ["missing_source_ids","mismatched_source_ids","unverified_source_ids"] {
             if let Some(json)=self.meta(key)?{warned_sources.extend(serde_json::from_str::<Vec<i64>>(&json)?);}
         }
         let selected: HashSet<_> = selected.iter().map(|v| v.to_ascii_lowercase()).collect();
@@ -1013,7 +1064,7 @@ impl CompactIndex {
                 }
             }
             transaction.execute("INSERT OR REPLACE INTO meta VALUES('scope',?)", [SCOPE])?;
-            for key in ["missing_npks","missing_source_ids","mismatched_npks","mismatched_source_ids"] {
+            for key in ["missing_npks","missing_source_ids","mismatched_npks","mismatched_source_ids","unverified_npks","unverified_source_ids"] {
                 transaction.execute("INSERT OR REPLACE INTO meta VALUES(?,'[]')",[key])?;
             }
             transaction.commit()?;
@@ -1355,10 +1406,11 @@ impl CompactIndex {
     }
     pub fn list_assets(&self, limit: usize) -> Result<Vec<Asset>> {
         if !self.source_bound()? { return Ok(Vec::new()); }
+        self.source_cache.borrow_mut().clear();
         let mut query=self.db.prepare(&format!("SELECT i.id,i.source,s.path,s.stamp,i.entry,i.views FROM imgs i JOIN sources s ON s.id=i.source WHERE i.state=1 AND {AVAILABLE_IMG_SOURCE} ORDER BY i.id"))?;
         let mut rows=query.query([])?;
         let mut assets=Vec::new();
-        let mut stamps=HashMap::new();
+        let mut stamps=HashSet::new();
         while let Some(row)=rows.next()? {
             let (id,source,path,expected,entry,views):(i64,i64,String,String,usize,Vec<u8>)=(row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?);
             let Some(resolved)=self.resolve_img(id,source,&path,&expected,entry,&mut stamps)? else{continue;};
@@ -1378,6 +1430,7 @@ impl CompactIndex {
         query_vector: Option<&[f32]>,
         query_signature: Option<(u64, u32, [u8; 16])>,
     ) -> Result<(CandidateHeap, CandidateHeap, CandidateHeap)> {
+        self.source_cache.borrow_mut().clear();
         let pq = self.pq.as_ref().context("紧凑索引尚未完成训练")?;
         let table = query_vector
             .as_ref()
@@ -1388,7 +1441,7 @@ impl CompactIndex {
         let mut semantic = BinaryHeap::new();
         let mut visual = BinaryHeap::new();
         let mut exact_candidates = BinaryHeap::new();
-        let mut stamps = HashMap::new();
+        let mut stamps = HashSet::new();
         let mut q = self
             .db
             .prepare(&format!("SELECT i.id,i.views,i.fprints,i.source,s.path,s.stamp,i.entry FROM imgs i JOIN sources s ON s.id=i.source WHERE (i.state=1 OR length(i.fprints)>0) AND {AVAILABLE_IMG_SOURCE}"))?;
@@ -1507,6 +1560,7 @@ impl CompactIndex {
             .transpose()?;
         let query_fingerprint = query_signature.map(|(hash, color, _)| (hash, color));
         let (semantic, visual, exact_candidates) = self.recall_candidates(query_vector.as_deref(), query_signature)?;
+        let mut checked=HashSet::new();
         if let Some(query) = &query_pixels {
             let mut matches = exact_candidates
                 .into_iter()
@@ -1515,7 +1569,7 @@ impl CompactIndex {
             matches.sort_by(|a, b| b.cmp(a));
             let mut hits = Vec::new();
             for candidate in matches {
-                let Some(resolved)=self.resolve_candidate(candidate.id,&mut HashMap::new())? else{continue;};
+                let Some(resolved)=self.resolve_candidate(candidate.id,&mut checked)? else{continue;};
                 let Some(img)=resolved.read() else{continue;};
                 let Ok(pixels)=img.decode_frame(candidate.frame) else{continue;};
                 if same_visible_pixels(query, &pixels) {
@@ -1562,7 +1616,7 @@ impl CompactIndex {
         let mut stale = 0;
         let mut no_semantic_frame = 0;
         for (candidate_index, candidate) in selected.iter().enumerate() {
-            let Some(resolved)=self.resolve_candidate(candidate.id,&mut HashMap::new())? else{stale+=1;continue;};
+            let Some(resolved)=self.resolve_candidate(candidate.id,&mut checked)? else{stale+=1;continue;};
             let Some(img)=resolved.read() else{stale+=1;continue;};
             let Ok(initial_pixels)=img.decode_frame(candidate.frame) else{stale+=1;continue;};
             // Only finalists are expanded. No per-frame descriptors persist.
@@ -2417,6 +2471,70 @@ mod tests {
     }
 
     #[test]
+    fn bind_content_identity_ignores_timestamp_changes() {
+        let task = tempfile::tempdir().unwrap();
+        let root = task.path().join("materials");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("sprite.npk");
+        compatibility_npk(&path, &[("sprite/one.img", compatibility_img(&[[1,2,3,255]]))]);
+        let mut index = CompactIndex::open(&task.path().join("index")).unwrap();
+        index.catalogue(&root, &AtomicBool::new(false), |_| {}).unwrap();
+        let before = incremental_img_snapshot(&index.db, 1);
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::File::options().write(true).open(&path).unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified + Duration::from_secs(1))).unwrap();
+        index.bind_root(&root).unwrap();
+        assert!(index.mismatched_npks().unwrap().is_empty());
+        assert_eq!(incremental_img_snapshot(&index.db, 1), before);
+    }
+
+    #[test]
+    fn bind_content_identity_detects_same_size_same_time_content_changes() {
+        let task = tempfile::tempdir().unwrap();
+        let root = task.path().join("materials");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("sprite.npk");
+        compatibility_npk(&path, &[("sprite/one.img", compatibility_img(&[[1,2,3,255]]))]);
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let length = fs::metadata(&path).unwrap().len();
+        let mut index = CompactIndex::open(&task.path().join("index")).unwrap();
+        index.catalogue(&root, &AtomicBool::new(false), |_| {}).unwrap();
+        compatibility_npk(&path, &[("sprite/one.img", compatibility_img(&[[9,8,7,255]]))]);
+        fs::File::options().write(true).open(&path).unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), length);
+        index.bind_root(&root).unwrap();
+        assert_eq!(index.mismatched_npks().unwrap(), vec!["sprite.npk"]);
+    }
+
+    #[test]
+    fn legacy_time_based_warnings_are_reclassified_after_restart() {
+        let (task, index, _, _) = changed_img_fixture();
+        index.db.execute("UPDATE sources SET stamp='123:456'", []).unwrap();
+        drop(index);
+        let index = CompactIndex::open(&task.path().join("index")).unwrap();
+        assert!(index.mismatched_npks().unwrap().is_empty());
+        assert_eq!(index.unverified_npks().unwrap(), vec!["sprite.npk"]);
+        assert_eq!(index.list_assets(1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bind_content_identity_keeps_legacy_baseline_unverified() {
+        let (task, mut index, _, _) = changed_img_fixture();
+        index.db.execute("UPDATE sources SET stamp='123:456'", []).unwrap();
+        index.bind_root(&task.path().join("materials")).unwrap();
+        assert!(index.mismatched_npks().unwrap().is_empty());
+        assert_eq!(index.meta("unverified_npks").unwrap().as_deref(), Some("[\"sprite.npk\"]"));
+        assert_eq!(index.db.query_row("SELECT stamp FROM sources", [], |row| row.get::<_, String>(0)).unwrap(), "123:456");
+        assert_eq!(index.list_assets(1).unwrap().len(), 1);
+        let keep=incremental_img_snapshot(&index.db,1);
+        index.catalogue(&task.path().join("materials"),&AtomicBool::new(false),|_|{}).unwrap();
+        assert!(index.unverified_npks().unwrap().is_empty());
+        assert_eq!(incremental_img_snapshot(&index.db,1),keep);
+        assert_eq!(index.db.query_row("SELECT stamp FROM sources",[],|row|row.get::<_,String>(0)).unwrap(),stamp(&task.path().join("materials/sprite.npk")).unwrap());
+    }
+
+    #[test]
     fn img_compatibility_cache_tracks_current_stamp_and_does_not_abort_on_bad_package() {
         let (task,index,query,vector)=changed_img_fixture();
         assert_eq!(index.list_assets(1).unwrap().len(),1);
@@ -2439,12 +2557,12 @@ mod tests {
         let changed=compatibility_img(&[[90,80,70,255],[60,50,40,255]]);
         assert_eq!(keep.len(),changed.len());
         compatibility_npk(&source,&[("sprite/keep.img",changed),("sprite/keep.img",keep)]);
-        let resolved=index.resolve_candidate(1,&mut HashMap::new()).unwrap().unwrap();
+        let resolved=index.resolve_candidate(1,&mut HashSet::new()).unwrap().unwrap();
         assert_eq!(resolved.entry,1,"same name and byte count are insufficient without the saved digest");
         assert!(same_visible_pixels(&resolved.read().unwrap().decode_frame(0).unwrap(),&query));
         index.db.execute("DELETE FROM img_identity WHERE img=1",[]).unwrap();
         index.bind_root(&task.path().join("materials")).unwrap();
-        assert!(index.resolve_candidate(1,&mut HashMap::new()).unwrap().is_none());
+        assert!(index.resolve_candidate(1,&mut HashSet::new()).unwrap().is_none());
         assert!(index.list_assets(1).unwrap().is_empty());
     }
 

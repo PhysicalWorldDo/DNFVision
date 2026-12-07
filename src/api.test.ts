@@ -57,6 +57,14 @@ describe('browser bridge uses the real Rust API', () => {
     expect(fetcher.mock.calls.map(call => call[0])).toEqual(['/api/sources/bind', '/api/sources/bind']);
   });
 
+  it('preserves a legacy content identity notice separately from mismatched NPKs', async () => {
+    const snapshot = { assetCount: 42, indexAvailable: true, missingNpks: [], mismatchedNpks: [], unverifiedNpks: ['legacy.NPK'], model: { ready: true, name: 'SigLIP 2', message: '已就绪', path: 'E:/models' }, dataDir: 'E:/data', libraryRoots: ['E:/DNF/ImagePacks2'] };
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify(snapshot)));
+    const bound = await api.bindSource('E:/DNF/ImagePacks2');
+    expect(bound.unverifiedNpks).toEqual(['legacy.NPK']);
+    expect(bound.mismatchedNpks).toEqual([]);
+  });
+
   it('keeps source removal errors visible to the caller', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ error: '训练或导入任务正在运行' }), { status: 400 }));
     expect(api).toHaveProperty('removeSource');

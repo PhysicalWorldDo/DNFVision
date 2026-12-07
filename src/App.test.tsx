@@ -33,6 +33,21 @@ test('version mismatches are non-blocking and listed separately from missing NPK
   expect(renderToStaticMarkup(<app.MissingNpkNotice missingNpks={[]} mismatchedNpks={[]}/>)).toBe('');
 });
 
+test('legacy NPKs without content identity are shown separately from version changes', () => {
+  const unverified = renderToStaticMarkup(<app.MissingNpkNotice unverifiedNpks={['legacy.NPK']}/>);
+  expect(unverified).toContain('1 个 NPK 的旧索引缺少内容校验信息');
+  expect(unverified).toContain('已保存的 IMG 内容校验仍用于复用兼容素材；重新清点可补齐 NPK 校验信息');
+  expect(unverified).toContain('查看缺少内容校验信息的 NPK');
+  expect(unverified).not.toContain('版本不匹配');
+  expect(unverified).not.toContain('legacy.NPK');
+  expect(unverified).not.toContain('role="alert"');
+  const mixed = renderToStaticMarkup(<app.MissingNpkNotice missingNpks={['missing.NPK']} mismatchedNpks={['changed.NPK']} unverifiedNpks={['legacy.NPK']}/>);
+  expect(mixed).toContain('缺少 1 个 NPK');
+  expect(mixed).toContain('版本不匹配 1 个 NPK');
+  expect(mixed).toContain('1 个 NPK 的旧索引缺少内容校验信息');
+  expect(mixed.match(/<details/g)).toHaveLength(3);
+});
+
 test('workbench offers image selection and paste without text search controls', () => {
   const markup = renderToStaticMarkup(<App/>);
   expect(markup).toContain('Ctrl+V 直接粘贴');

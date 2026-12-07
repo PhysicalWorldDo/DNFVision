@@ -11,9 +11,10 @@ use std::{
     fs::{self, File},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
-    time::{Instant, UNIX_EPOCH},
+    time::Instant,
 };
 use vision_core::{foreground_bounds, Engine, SearchHit, SearchRequest};
+use vision_core::source_identity::file_stamp as source_stamp;
 
 const VIEW_BYTES: usize = 80;
 const SEED: u64 = 0x2026_1201_7a31_5b09;
@@ -229,14 +230,6 @@ fn visible(image: &RgbaImage) -> Result<RgbaImage> {
         }
     }
     Ok(crop)
-}
-fn source_stamp(path: &Path) -> Result<String> {
-    let metadata = fs::metadata(path)?;
-    Ok(format!(
-        "{}:{}",
-        metadata.len(),
-        metadata.modified()?.duration_since(UNIX_EPOCH)?.as_nanos()
-    ))
 }
 fn find_nonrepresentative(
     img: &Img,

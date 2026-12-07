@@ -1,4 +1,5 @@
 use crate::{model::Siglip, *};
+use crate::source_identity::file_stamp;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use image::{imageops::FilterType, DynamicImage, ImageFormat, RgbaImage};
@@ -10,7 +11,7 @@ use std::{
     io::Cursor,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
-    time::{Instant, UNIX_EPOCH},
+    time::Instant,
 };
 use walkdir::WalkDir;
 
@@ -127,6 +128,7 @@ impl Engine {
             index_available: self.compact.as_ref().is_some_and(|index| index.index_available().unwrap_or(false)),
             missing_npks: self.compact.as_ref().and_then(|index| index.missing_npks().ok()).unwrap_or_default(),
             mismatched_npks: self.compact.as_ref().and_then(|index| index.mismatched_npks().ok()).unwrap_or_default(),
+            unverified_npks: self.compact.as_ref().and_then(|index| index.unverified_npks().ok()).unwrap_or_default(),
             model: self.model_status(),
             data_dir: path_label(&self.directory),
             library_roots,
@@ -963,18 +965,6 @@ fn supported_path(path: &Path) -> bool {
         )
     })
 }
-fn file_stamp(path: &Path) -> Result<String> {
-    let metadata = fs::metadata(path)?;
-    Ok(format!(
-        "{}:{}",
-        metadata.len(),
-        metadata
-            .modified()?
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ))
-}
 fn asset_identity(path: &Path, inner: Option<&str>, frame: Option<u32>) -> String {
     let mut digest = Sha256::new();
     let path = path_label(path);
@@ -1091,6 +1081,34 @@ fn thumbnail_url(image: &RgbaImage) -> Result<String> {
 
 #[cfg(test)]
 mod batch_tests {
+    #[test]
+    fn source_stamp_ignores_modification_time_when_bytes_are_identical() {
+        let task = tempfile::tempdir().unwrap();
+        let path = task.path().join("same.npk");
+        std::fs::write(&path, b"unchanged NPK bytes").unwrap();
+        let first = super::file_stamp(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified + std::time::Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!(super::file_stamp(&path).unwrap(), first);
+    }
+
+    #[test]
+    fn source_stamp_detects_same_size_content_change_with_identical_modification_time() {
+        let task = tempfile::tempdir().unwrap();
+        let path = task.path().join("changed.npk");
+        std::fs::write(&path, b"first NPK bytes").unwrap();
+        let first = super::file_stamp(&path).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        std::fs::write(&path, b"other NPK bytes").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(metadata.modified().unwrap()))
+            .unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), metadata.len());
+        assert_ne!(super::file_stamp(&path).unwrap(), first);
+    }
+
     #[test]
     fn configured_model_path_takes_precedence_over_a_saved_absolute_path() {
         let current = std::path::PathBuf::from("E:/portable/models/siglip2");

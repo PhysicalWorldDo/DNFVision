@@ -1,6 +1,6 @@
 //! Explicit read-only, small-bank quantization evaluation; never an end-to-end
 //! screenshot benchmark or a full-library ANN recall claim.
-use crate::{model::Siglip, ProductQuantizer};
+use crate::{model::Siglip, source_identity::file_stamp as stamp, ProductQuantizer};
 use anyhow::{bail, Context, Result};
 use dnf_resource::NpkArchive;
 use rusqlite::{Connection, OpenFlags};
@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    time::{Instant, UNIX_EPOCH},
+    time::Instant,
 };
 
 const BANK_LIMIT: usize = 512;
@@ -64,14 +64,6 @@ struct Inferred {
     reencoded: Vec<u8>,
 }
 
-fn stamp(path: &Path) -> Result<String> {
-    let m = fs::metadata(path)?;
-    Ok(format!(
-        "{}:{}",
-        m.len(),
-        m.modified()?.duration_since(UNIX_EPOCH)?.as_nanos()
-    ))
-}
 fn describe(values: &[f64]) -> Value {
     if values.is_empty() {
         return Value::Null;

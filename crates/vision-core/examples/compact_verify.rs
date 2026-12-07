@@ -9,10 +9,11 @@ use std::{
     fs::{self, File},
     io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use vision_core::{
     compact::{directory_bytes, excluded_img_path, is_avatar_npk},
+    source_identity::{content_stamp_size, file_stamp},
     ProductQuantizer,
 };
 
@@ -42,15 +43,6 @@ fn check_packed(bytes: &[u8], record_bytes: usize, frame_count: u64) -> PackedCh
         }
     }
     check
-}
-
-fn file_stamp(path: &Path) -> Result<String> {
-    let metadata = fs::metadata(path)?;
-    Ok(format!(
-        "{}:{}",
-        metadata.len(),
-        metadata.modified()?.duration_since(UNIX_EPOCH)?.as_nanos()
-    ))
 }
 
 #[derive(Default, Serialize)]
@@ -291,6 +283,12 @@ fn main() -> Result<()> {
             );
         }
         match file_stamp(Path::new(&source.path)) {
+            Ok(actual) if content_stamp_size(&source.stamp).is_none() => issue(
+                &mut issues,
+                "source_content_unverified",
+                1,
+                Some(json!({"location":location,"stored":source.stamp,"actual":actual})),
+            ),
             Ok(actual) if actual != source.stamp => issue(
                 &mut issues,
                 "source_stamp_mismatch",
@@ -299,7 +297,7 @@ fn main() -> Result<()> {
             ),
             Err(error) => issue(
                 &mut issues,
-                "source_metadata_io",
+                "source_content_io",
                 1,
                 Some(json!({"location":location,"error":error.to_string()})),
             ),
@@ -619,9 +617,9 @@ mod tests {
     }
 
     #[test]
-    fn source_stamp_detects_same_size_mtime_changes_and_size_changes() {
+    fn source_stamp_ignores_time_and_detects_content_and_size_changes() {
         let tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.work/compact-img-index-20261201/tmp");
+            .join("../../.work/npk-content-identity/tmp");
         fs::create_dir_all(&tmp).unwrap();
         let directory = tempfile::tempdir_in(tmp).unwrap();
         let path = directory.path().join("synthetic-source.bin");
@@ -635,10 +633,19 @@ mod tests {
             .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(10_000)))
             .unwrap();
         let second = file_stamp(&path).unwrap();
-        assert_ne!(first, second);
+        assert_eq!(first, second);
+        fs::write(&path, [2; 4]).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(10_000)))
+            .unwrap();
+        let changed = file_stamp(&path).unwrap();
+        assert_ne!(second, changed);
         fs::write(&path, [1; 5]).unwrap();
         let third = file_stamp(&path).unwrap();
         assert!(third.starts_with("5:"));
-        assert_ne!(second, third);
+        assert_ne!(changed, third);
     }
 }

@@ -169,6 +169,19 @@ impl NpkArchive {
     }
 
     pub fn read_img(&self, entry: &NpkEntry) -> Result<Img> {
+        Img::parse(entry.inner_path.clone(), self.read_img_bytes(entry)?)
+    }
+
+    /// Verify the exact payload bytes that are parsed, without relying on file timestamps.
+    pub fn read_img_verified(&self, entry: &NpkEntry, expected_sha256: &[u8]) -> Result<Img> {
+        let bytes = self.read_img_bytes(entry)?;
+        if &Sha256::digest(&bytes)[..] != expected_sha256 {
+            return Err(Error::Invalid(format!("IMG payload SHA-256 mismatch: {}", entry.inner_path)));
+        }
+        Img::parse(entry.inner_path.clone(), bytes)
+    }
+
+    fn read_img_bytes(&self, entry: &NpkEntry) -> Result<Vec<u8>> {
         if entry.size > MAX_IMG_BYTES {
             return Err(Error::Limit(format!(
                 "IMG exceeds {MAX_IMG_BYTES} bytes: {}",
@@ -179,7 +192,7 @@ impl NpkArchive {
         file.seek(SeekFrom::Start(entry.offset))?;
         let mut bytes = vec![0; entry.size as usize];
         file.read_exact(&mut bytes)?;
-        Img::parse(entry.inner_path.clone(), bytes)
+        Ok(bytes)
     }
 }
 
@@ -744,6 +757,68 @@ fn decompress(encoded: &[u8], expected: usize) -> Result<Vec<u8>> {
         }
     }
     Err(Error::Invalid("IMG zlib payload or decoded size".into()))
+}
+
+#[cfg(test)]
+mod verified_payload_tests {
+    use super::*;
+    use std::{fs, sync::atomic::{AtomicUsize, Ordering}};
+
+    static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+    }
+
+    fn fixture() -> (Fixture, NpkArchive, Vec<u8>, Vec<u8>) {
+        let mut payload = b"Neople Img File\0".to_vec();
+        for value in [36i32, 0, 2, 1, 0x10, 5, 1, 1, 4, 0, 0, 1, 1] {
+            payload.extend(value.to_le_bytes());
+        }
+        payload.extend([10, 20, 30, 255]);
+        let mut bytes = b"NeoplePack_Bill\0".to_vec();
+        bytes.extend(1i32.to_le_bytes());
+        bytes.extend(316i32.to_le_bytes());
+        bytes.extend((payload.len() as i32).to_le_bytes());
+        let mut encoded = [0u8; 256];
+        let name = b"sprite/test.img";
+        encoded[..name.len()].copy_from_slice(name);
+        let key = b"puchikon@neople dungeon and fighter ";
+        for (index, value) in encoded.iter_mut().enumerate() {
+            *value ^= if index < key.len() { key[index] } else if index < 255 { b"DNF"[index % 3] } else { 0 };
+        }
+        bytes.extend(encoded);
+        bytes.extend(Sha256::digest(&bytes[..bytes.len() / 17 * 17]));
+        bytes.extend(&payload);
+        let path = std::env::temp_dir().join(format!("dnf-verified-payload-{}-{}.npk", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed)));
+        fs::write(&path, &bytes).unwrap();
+        let archive = NpkArchive::open(&path).unwrap();
+        (Fixture(path), archive, bytes, Sha256::digest(payload).to_vec())
+    }
+
+    #[test]
+    fn verified_payload_reads_matching_img_bytes() {
+        let (_file, archive, _bytes, digest) = fixture();
+        let img = archive.read_img_verified(&archive.entries()[0], &digest).unwrap();
+        assert_eq!(img.decode_frame(0).unwrap().as_raw(), &[30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn verified_payload_rejects_same_size_replacement_with_preserved_mtime() {
+        let (file, archive, mut bytes, digest) = fixture();
+        let original = fs::metadata(&file.0).unwrap();
+        *bytes.last_mut().unwrap() = 254;
+        fs::write(&file.0, bytes).unwrap();
+        File::options().write(true).open(&file.0).unwrap()
+            .set_times(fs::FileTimes::new().set_modified(original.modified().unwrap())).unwrap();
+        let current = fs::metadata(&file.0).unwrap();
+        assert_eq!(current.len(), original.len());
+        assert_eq!(current.modified().unwrap(), original.modified().unwrap());
+        let result = archive.read_img_verified(&archive.entries()[0], &digest);
+        assert!(matches!(result, Err(Error::Invalid(ref reason)) if reason.contains("SHA-256")), "changed payload must fail its content check");
+    }
 }
 
 #[cfg(test)]

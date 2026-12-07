@@ -3,7 +3,7 @@ $taskTemp = Join-Path $projectRoot '.work\tmp'
 New-Item -ItemType Directory -Path $taskTemp -Force | Out-Null
 $env:TEMP = $taskTemp
 $env:TMP = $taskTemp
-$env:CARGO_TARGET_DIR = Join-Path $projectRoot 'target'
+if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $projectRoot 'target' }
 $env:npm_config_cache = Join-Path $projectRoot '.work\npm-cache'
 $env:DNF_VISION_HOME = $projectRoot
 $env:CARGO_HTTP_TIMEOUT = '30'
