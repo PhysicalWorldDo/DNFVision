@@ -38,15 +38,15 @@ export function MissingNpkNotice({ missingNpks = [], mismatchedNpks = [], unveri
       {missingExpanded && <ul>{missingNpks.map(path => <li key={path}>{path}</li>)}</ul>}
     </details>
   </div>}{mismatchedNpks.length > 0 && <div className="missing-npk-note">
-    <p className="engine-note" role="status">版本不匹配 {number.format(mismatchedNpks.length)} 个 NPK。按 IMG 核验素材，复用兼容 IMG 的现有索引，仅跳过变化或无法读取的 IMG。</p>
+    <p className="engine-note" role="status">大小不匹配 {number.format(mismatchedNpks.length)} 个 NPK。按 IMG 核验素材，复用兼容 IMG 的现有索引，仅跳过变化或无法读取的 IMG。</p>
     <details open={mismatchedExpanded} onToggle={event => setMismatchedExpanded(event.currentTarget.open)}>
-      <summary>查看版本不匹配的 NPK</summary>
+      <summary>查看大小不匹配的 NPK</summary>
       {mismatchedExpanded && <ul>{mismatchedNpks.map(path => <li key={path}>{path}</li>)}</ul>}
     </details>
   </div>}{unverifiedNpks.length > 0 && <div className="missing-npk-note">
-    <p className="engine-note" role="status">{number.format(unverifiedNpks.length)} 个 NPK 的旧索引缺少内容校验信息。已保存的 IMG 内容校验仍用于复用兼容素材；重新清点可补齐 NPK 校验信息。</p>
+    <p className="engine-note" role="status">{number.format(unverifiedNpks.length)} 个 NPK 的文件大小无法确认。原索引保留，检索时继续按 IMG 核验素材。</p>
     <details open={unverifiedExpanded} onToggle={event => setUnverifiedExpanded(event.currentTarget.open)}>
-      <summary>查看缺少内容校验信息的 NPK</summary>
+      <summary>查看无法确认大小的 NPK</summary>
       {unverifiedExpanded && <ul>{unverifiedNpks.map(path => <li key={path}>{path}</li>)}</ul>}
     </details>
   </div>}</>;
@@ -371,7 +371,7 @@ function App() {
       {job?.running && <div className="sidebar-progress">{job.kind === 'training' ? <button className="training-sidebar" onClick={() => navigate('training')}><LoaderCircle size={13} className="spin"/><span>{trainingPhase(job.phase)}<small>{number.format(job.progress.processed)} / {number.format(job.progress.total)}</small></span></button> : importProgress(true)}</div>}
       <div className="sidebar-bottom">
         <button className={`engine-summary ${modelReady ? 'is-ready' : ''}`} onClick={() => navigate('models')}><span className={`status-dot ${modelReady ? 'ready' : ''}`}/><span><strong>{modelReady ? '图像引擎已就绪' : '图像引擎未加载'}</strong><small>{snapshot?.model.name || 'SigLIP 2 · 本地推理'}</small></span><ChevronRight size={14}/></button>
-        <div className="local-note"><span>v1.0.1</span></div>
+        <div className="local-note"><span>v1.0.2</span></div>
       </div>
     </aside>
 

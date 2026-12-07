@@ -15,36 +15,37 @@ test('missing NPKs are a non-blocking collapsed notice', () => {
   expect(renderToStaticMarkup(<app.MissingNpkNotice missingNpks={[]}/>)).toBe('');
 });
 
-test('version mismatches are non-blocking and listed separately from missing NPKs', () => {
+test('size mismatches are non-blocking and listed separately from missing NPKs', () => {
   const mismatchOnly = renderToStaticMarkup(<app.MissingNpkNotice mismatchedNpks={['nested/changed.NPK']}/>);
-  expect(mismatchOnly).toContain('版本不匹配 1 个 NPK');
+  expect(mismatchOnly).toContain('大小不匹配 1 个 NPK');
   expect(mismatchOnly).toContain('按 IMG 核验素材，复用兼容 IMG 的现有索引，仅跳过变化或无法读取的 IMG');
   expect(mismatchOnly).not.toContain('IMG／帧');
   expect(mismatchOnly).not.toContain('跳过不兼容资源');
-  expect(mismatchOnly).toContain('查看版本不匹配的 NPK');
+  expect(mismatchOnly).toContain('查看大小不匹配的 NPK');
   expect(mismatchOnly).not.toContain('缺少');
   expect(mismatchOnly).not.toContain('nested/changed.NPK');
   expect(mismatchOnly).not.toContain('role="alert"');
   expect(mismatchOnly).not.toContain('disabled');
   const mixed = renderToStaticMarkup(<app.MissingNpkNotice missingNpks={['missing.NPK']} mismatchedNpks={['changed.NPK']}/>);
   expect(mixed).toContain('缺少 1 个 NPK');
-  expect(mixed).toContain('版本不匹配 1 个 NPK');
+  expect(mixed).toContain('大小不匹配 1 个 NPK');
   expect(mixed.match(/<details/g)).toHaveLength(2);
   expect(renderToStaticMarkup(<app.MissingNpkNotice missingNpks={[]} mismatchedNpks={[]}/>)).toBe('');
 });
 
-test('legacy NPKs without content identity are shown separately from version changes', () => {
+test('unreadable indexed sizes are distinct from missing packages and size changes', () => {
   const unverified = renderToStaticMarkup(<app.MissingNpkNotice unverifiedNpks={['legacy.NPK']}/>);
-  expect(unverified).toContain('1 个 NPK 的旧索引缺少内容校验信息');
-  expect(unverified).toContain('已保存的 IMG 内容校验仍用于复用兼容素材；重新清点可补齐 NPK 校验信息');
-  expect(unverified).toContain('查看缺少内容校验信息的 NPK');
+  expect(unverified).toContain('1 个 NPK 的文件大小无法确认');
+  expect(unverified).toContain('原索引保留，检索时继续按 IMG 核验素材');
+  expect(unverified).toContain('查看无法确认大小的 NPK');
+  expect(unverified).not.toContain('迁移');
   expect(unverified).not.toContain('版本不匹配');
   expect(unverified).not.toContain('legacy.NPK');
   expect(unverified).not.toContain('role="alert"');
   const mixed = renderToStaticMarkup(<app.MissingNpkNotice missingNpks={['missing.NPK']} mismatchedNpks={['changed.NPK']} unverifiedNpks={['legacy.NPK']}/>);
   expect(mixed).toContain('缺少 1 个 NPK');
-  expect(mixed).toContain('版本不匹配 1 个 NPK');
-  expect(mixed).toContain('1 个 NPK 的旧索引缺少内容校验信息');
+  expect(mixed).toContain('大小不匹配 1 个 NPK');
+  expect(mixed).toContain('1 个 NPK 的文件大小无法确认');
   expect(mixed.match(/<details/g)).toHaveLength(3);
 });
 

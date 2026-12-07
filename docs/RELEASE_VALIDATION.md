@@ -1,4 +1,21 @@
-# v1.0.1 发布验收
+# v1.0.2 发布验收
+
+版本：1.0.2，Windows x64，2026-12-07。发布说明见 [v1.0.2](RELEASE_NOTES_v1.0.2.md)。
+
+- Cargo workspace、npm、Tauri、工具描述和界面版本统一为 1.0.2。
+- 绑定和启动来源检查只比较 NPK 文件大小，不读取整包内容计算 SHA-256，不使用文件时间。旧 `size:mtime` 与新 `size:sha256` 记录直接读取已有大小字段，索引无需迁移或重训。
+- 同大小内容差异不在绑定阶段判断；实际 IMG 检索仍保留名称、载荷大小和 SHA-256 校验。
+- 已有用户索引、识别特征、模型码本和素材绑定继续保留。原始 NPK/IMG/PVF 只读。
+
+- 三个项目 crate 的单元、集成及 HTTP 契约测试共 185 项通过，7 项外部资源或模型测试按既有标记忽略；前端 38 项、TypeScript 和生产前端构建通过。Windows 数据锁回归先确认 NPK 内容不可读，再验证绑定仍能靠元数据成功。
+- 完整真实索引副本验证：16,532 个旧时间记录端到端绑定耗时 5,087ms，16,448 个内容摘要记录为 4,906ms，均包含同步刷新 200 个预览；这是本机 Rust 验证服务测量，非所有机器的耗时保证。两种索引的 sources、imgs、img_identity、模型/PQ 元数据逐字段比较均无变化，无缺失、大小不匹配或无法核验提示。
+- Codex 内置浏览器连接真实 Rust 后端，确认生产前端 v1.0.2、完整旧库直接绑定、166,420 个可检索 IMG、素材来源保留且无摘要迁移提示；控制台无错误。未使用 Windows 界面点击自动化。
+- 原生 EXE 版本为 1.0.2；正式 ZIP 解压副本自检通过，首次来源为空、索引可用、FP16 / DirectML 图像模型实际加载成功。本机固定 release/data 更新前后逐文件 SHA-256 相同，打包暂存与解压验证副本已清理。
+- ZIP 为 313,923,847 字节，SHA-256：`3dc79525badab2c5e52faeca2a58a1935320e63103fb86a51c5b45cd8b8c1fe3`；EXE SHA-256：`0fb78f8301ceff8b435d9f2b8ca8b1fc5d8f506dd4bdfeaad63935cad754a9b9`。
+
+发布入口：[GitHub v1.0.2](https://github.com/PhysicalWorldDo/DNFVision/releases/tag/v1.0.2)、[CNB Releases](https://cnb.cool/PhysicalWorldDo/DNFVision/-/releases)。
+
+## v1.0.1 历史验收
 
 版本：1.0.1，Windows x64，2026-12-07。发布说明见 [v1.0.1](RELEASE_NOTES_v1.0.1.md)。
 

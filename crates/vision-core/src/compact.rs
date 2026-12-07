@@ -1,6 +1,6 @@
 //! IMG-level compact semantic index. Source resources are always read-only.
 use crate::exclusions::{DefaultExclusionRules,is_official_npk};
-use crate::source_identity::{content_stamp_size, file_stamp as stamp};
+use crate::source_identity::{content_stamp_size, file_stamp as stamp, stamp_size};
 use crate::{model::Siglip, pq::ProductQuantizer, *};
 use anyhow::{anyhow, bail, Context, Result};
 use dnf_resource::{Img, NpkArchive};
@@ -463,36 +463,61 @@ impl CompactIndex {
             pq,
             source_cache: RefCell::new(HashMap::new()),
         };
-        index.reclassify_legacy_warnings()?;
+        index.refresh_source_size_warnings()?;
         Ok(index)
     }
-    fn reclassify_legacy_warnings(&mut self) -> Result<()> {
-        let Some(root)=self.root()? else{return Ok(());};
-        let sources={let mut query=self.db.prepare("SELECT id,path,stamp FROM sources")?;
-            let rows=query.query_map([],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;rows};
-        let legacy:HashSet<_>=sources.iter().filter(|(_,_,stamp)|content_stamp_size(stamp).is_none()).map(|(id,_,_)|*id).collect();
-        if legacy.is_empty(){return Ok(());}
-        let ids=|key|->Result<HashSet<i64>>{Ok(self.meta(key)?.map(|json|serde_json::from_str(&json)).transpose()?.unwrap_or_default())};
-        let missing=ids("missing_source_ids")?;
-        let mismatched=ids("mismatched_source_ids")?;
-        let mut unverified_paths=Vec::new();let mut unverified_ids=Vec::new();
-        let mut mismatched_paths=Vec::new();let mut mismatched_ids=Vec::new();
-        for (id,path,_) in sources {
-            if missing.contains(&id){continue;}
-            let display=crate::exclusions::relative_npk_path(Path::new(&root),Path::new(&path)).unwrap_or(path);
-            if legacy.contains(&id) {
-                unverified_paths.push(display);
-                unverified_ids.push(id);
-            } else if mismatched.contains(&id) {
-                mismatched_paths.push(display);
-                mismatched_ids.push(id);
+    fn refresh_source_size_warnings(&mut self) -> Result<()> {
+        if !self.source_bound()? { return Ok(()); }
+        let Some(root) = self.root()? else { return Ok(()); };
+        let sources = {
+            let mut query = self.db.prepare("SELECT id,path,stamp FROM sources ORDER BY id")?;
+            let rows = query.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let mut missing_paths = Vec::new();
+        let mut missing_ids = Vec::new();
+        let mut mismatched_paths = Vec::new();
+        let mut mismatched_ids = Vec::new();
+        let mut unverified_paths = Vec::new();
+        let mut unverified_ids = Vec::new();
+        for (id, path, expected) in sources {
+            let display = crate::exclusions::relative_npk_path(Path::new(&root), Path::new(&path)).unwrap_or_else(|_| path.clone());
+            match fs::metadata(&path) {
+                Ok(metadata) => match stamp_size(&expected) {
+                    Some(size) if size != metadata.len() => {
+                        mismatched_paths.push(display);
+                        mismatched_ids.push(id);
+                    }
+                    Some(_) => {}
+                    None => {
+                        unverified_paths.push(display);
+                        unverified_ids.push(id);
+                    }
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    missing_paths.push(display);
+                    missing_ids.push(id);
+                }
+                Err(_) => {
+                    unverified_paths.push(display);
+                    unverified_ids.push(id);
+                }
             }
         }
-        unverified_paths.sort();mismatched_paths.sort();
-        let transaction=self.db.transaction()?;
-        for (key,json) in [("unverified_npks",serde_json::to_string(&unverified_paths)?),("unverified_source_ids",serde_json::to_string(&unverified_ids)?),
-            ("mismatched_npks",serde_json::to_string(&mismatched_paths)?),("mismatched_source_ids",serde_json::to_string(&mismatched_ids)?)] {
-            transaction.execute("INSERT OR REPLACE INTO meta VALUES(?,?)",params![key,json])?;
+        missing_paths.sort();
+        mismatched_paths.sort();
+        unverified_paths.sort();
+        let transaction = self.db.transaction()?;
+        for (key, json) in [
+            ("missing_npks", serde_json::to_string(&missing_paths)?),
+            ("missing_source_ids", serde_json::to_string(&missing_ids)?),
+            ("mismatched_npks", serde_json::to_string(&mismatched_paths)?),
+            ("mismatched_source_ids", serde_json::to_string(&mismatched_ids)?),
+            ("unverified_npks", serde_json::to_string(&unverified_paths)?),
+            ("unverified_source_ids", serde_json::to_string(&unverified_ids)?),
+        ] {
+            transaction.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", params![key, json])?;
         }
         transaction.commit()?;
         Ok(())
@@ -585,7 +610,7 @@ impl CompactIndex {
                     }
                 }
             }
-        } else {
+        } else if content_stamp_size(expected).is_some() {
             // Older/manual indexes may lack an IMG digest. Only a verified
             // whole-file content identity can authorize their saved ordinal.
             if !cached.content_checked {
@@ -636,8 +661,8 @@ impl CompactIndex {
         self.db.execute("INSERT OR REPLACE INTO meta VALUES('source_bound','0')", [])?;
         Ok(())
     }
-    /// Reuse saved features after checking indexed paths, sizes and full SHA-256.
-    /// Legacy metadata stamps remain unverified until explicitly recatalogued.
+    /// Reuse saved features after checking indexed paths and byte lengths only.
+    /// Existing timestamp and content stamps already contain the required size.
     pub(crate) fn bind_root(&mut self, root: &Path) -> Result<()> {
         let previous = self.root()?.context("没有可绑定的现成索引，请先建立素材索引")?;
         let root = root.canonicalize().context("素材来源目录不存在")?;
@@ -672,9 +697,9 @@ impl CompactIndex {
                 Err(error) => return Err(error).with_context(|| format!("无法读取素材来源 NPK：{relative}")),
             };
             if !target.starts_with(&root) { bail!("NPK 位于素材来源目录之外：{relative}"); }
-            let expected_size=content_stamp_size(&expected);
+            let expected_size=stamp_size(&expected);
             if let Some(bytes)=expected_size {
-                if fs::metadata(&target)?.len()!=bytes || stamp(&target)? != expected {
+                if fs::metadata(&target)?.len()!=bytes {
                     mismatched.push(relative);
                     mismatched_ids.push(id);
                 }
@@ -2489,7 +2514,7 @@ mod tests {
     }
 
     #[test]
-    fn bind_content_identity_detects_same_size_same_time_content_changes() {
+    fn size_only_binding_accepts_same_size_content_changes() {
         let task = tempfile::tempdir().unwrap();
         let root = task.path().join("materials");
         fs::create_dir(&root).unwrap();
@@ -2504,34 +2529,116 @@ mod tests {
             .set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), length);
         index.bind_root(&root).unwrap();
-        assert_eq!(index.mismatched_npks().unwrap(), vec!["sprite.npk"]);
+        assert!(index.mismatched_npks().unwrap().is_empty());
     }
 
     #[test]
-    fn legacy_time_based_warnings_are_reclassified_after_restart() {
+    fn size_only_binding_clears_legacy_time_warnings_after_restart() {
         let (task, index, _, _) = changed_img_fixture();
-        index.db.execute("UPDATE sources SET stamp='123:456'", []).unwrap();
+        let expected = format!("{}:456", fs::metadata(task.path().join("materials/sprite.npk")).unwrap().len());
+        index.db.execute("UPDATE sources SET stamp=?", [&expected]).unwrap();
+        index.db.execute("INSERT OR REPLACE INTO meta VALUES('unverified_npks','[\"sprite.npk\"]')", []).unwrap();
+        index.db.execute("INSERT OR REPLACE INTO meta VALUES('unverified_source_ids','[1]')", []).unwrap();
         drop(index);
         let index = CompactIndex::open(&task.path().join("index")).unwrap();
         assert!(index.mismatched_npks().unwrap().is_empty());
-        assert_eq!(index.unverified_npks().unwrap(), vec!["sprite.npk"]);
+        assert!(index.unverified_npks().unwrap().is_empty());
+        assert_eq!(index.db.query_row("SELECT stamp FROM sources", [], |row| row.get::<_, String>(0)).unwrap(), expected);
         assert_eq!(index.list_assets(1).unwrap().len(), 1);
     }
 
     #[test]
-    fn bind_content_identity_keeps_legacy_baseline_unverified() {
+    fn size_only_binding_clears_saved_content_mismatch_after_restart() {
+        let (task, index, _, _) = changed_img_fixture();
+        let expected = format!("{}:sha256:{}", fs::metadata(task.path().join("materials/sprite.npk")).unwrap().len(), "0".repeat(64));
+        index.db.execute("UPDATE sources SET stamp=?", [&expected]).unwrap();
+        drop(index);
+        let index = CompactIndex::open(&task.path().join("index")).unwrap();
+        assert!(index.mismatched_npks().unwrap().is_empty());
+        assert!(index.unverified_npks().unwrap().is_empty());
+        assert_eq!(index.db.query_row("SELECT stamp FROM sources", [], |row| row.get::<_, String>(0)).unwrap(), expected);
+    }
+
+    #[test]
+    fn size_only_binding_does_not_refresh_source_paths_when_unbound() {
+        let (task, index, _, _) = changed_img_fixture();
+        let source = task.path().join("materials/sprite.npk");
+        let expected = format!("{}:456", fs::metadata(&source).unwrap().len());
+        index.db.execute("UPDATE sources SET stamp=?", [&expected]).unwrap();
+        index.db.execute("INSERT OR REPLACE INTO meta VALUES('source_bound','0')", []).unwrap();
+        let missing = index.meta("missing_npks").unwrap();
+        let mismatched = index.meta("mismatched_npks").unwrap();
+        let unverified = index.meta("unverified_npks").unwrap();
+        drop(index);
+        fs::rename(&source, task.path().join("hidden.npk")).unwrap();
+        let index = CompactIndex::open(&task.path().join("index")).unwrap();
+        assert!(!index.source_bound().unwrap());
+        assert_eq!(index.meta("missing_npks").unwrap(), missing);
+        assert_eq!(index.meta("mismatched_npks").unwrap(), mismatched);
+        assert_eq!(index.meta("unverified_npks").unwrap(), unverified);
+    }
+
+    #[test]
+    fn size_only_binding_accepts_existing_stamp_formats_without_migration() {
         let (task, mut index, _, _) = changed_img_fixture();
-        index.db.execute("UPDATE sources SET stamp='123:456'", []).unwrap();
+        let bytes = fs::metadata(task.path().join("materials/sprite.npk")).unwrap().len();
+        let keep = incremental_img_snapshot(&index.db,1);
+        for expected in [format!("{bytes}:456"), format!("{bytes}:sha256:{}", "0".repeat(64)), bytes.to_string()] {
+            index.db.execute("UPDATE sources SET stamp=?", [&expected]).unwrap();
+            index.bind_root(&task.path().join("materials")).unwrap();
+            assert!(index.mismatched_npks().unwrap().is_empty());
+            assert!(index.unverified_npks().unwrap().is_empty());
+            assert_eq!(index.db.query_row("SELECT stamp FROM sources", [], |row| row.get::<_, String>(0)).unwrap(), expected);
+            assert_eq!(incremental_img_snapshot(&index.db,1), keep);
+            assert_eq!(index.list_assets(1).unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn size_only_binding_reports_changed_size_and_keeps_saved_stamp() {
+        let (task, mut index, _, _) = changed_img_fixture();
+        let path = task.path().join("materials/sprite.npk");
+        let expected = format!("{}:456", fs::metadata(&path).unwrap().len());
+        index.db.execute("UPDATE sources SET stamp=?", [&expected]).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.push(0);
+        fs::write(&path, bytes).unwrap();
+        index.bind_root(&task.path().join("materials")).unwrap();
+        assert_eq!(index.mismatched_npks().unwrap(), vec!["sprite.npk"]);
+        assert!(index.unverified_npks().unwrap().is_empty());
+        assert_eq!(index.db.query_row("SELECT stamp FROM sources", [], |row| row.get::<_, String>(0)).unwrap(), expected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn size_only_binding_does_not_read_locked_package_payload() {
+        use std::io::Read;
+        let (task, mut index, _, _) = changed_img_fixture();
+        let path = task.path().join("materials/sprite.npk");
+        let expected = format!("{}:sha256:{}", fs::metadata(&path).unwrap().len(), "0".repeat(64));
+        index.db.execute("UPDATE sources SET stamp=?", [&expected]).unwrap();
+        let lock = fs::File::options().read(true).write(true).open(&path).unwrap();
+        lock.lock().unwrap();
+        let mut reader = fs::File::open(&path).unwrap();
+        assert!(reader.read_exact(&mut [0]).is_err(), "fixture must deny payload reads");
+        assert!(fs::metadata(&path).is_ok(), "metadata must remain readable");
         index.bind_root(&task.path().join("materials")).unwrap();
         assert!(index.mismatched_npks().unwrap().is_empty());
-        assert_eq!(index.meta("unverified_npks").unwrap().as_deref(), Some("[\"sprite.npk\"]"));
-        assert_eq!(index.db.query_row("SELECT stamp FROM sources", [], |row| row.get::<_, String>(0)).unwrap(), "123:456");
-        assert_eq!(index.list_assets(1).unwrap().len(), 1);
-        let keep=incremental_img_snapshot(&index.db,1);
-        index.catalogue(&task.path().join("materials"),&AtomicBool::new(false),|_|{}).unwrap();
         assert!(index.unverified_npks().unwrap().is_empty());
-        assert_eq!(incremental_img_snapshot(&index.db,1),keep);
-        assert_eq!(index.db.query_row("SELECT stamp FROM sources",[],|row|row.get::<_,String>(0)).unwrap(),stamp(&task.path().join("materials/sprite.npk")).unwrap());
+    }
+
+    #[test]
+    fn size_only_binding_legacy_candidate_without_img_identity_skips_whole_package_hash() {
+        let (task, index, _, _) = changed_img_fixture();
+        let path = task.path().join("materials/sprite.npk");
+        let expected = format!("{}:456", fs::metadata(&path).unwrap().len());
+        index.db.execute("UPDATE sources SET stamp=?", [&expected]).unwrap();
+        index.db.execute("DELETE FROM img_identity WHERE img=1", []).unwrap();
+        assert!(index.resolve_candidate(1, &mut HashSet::new()).unwrap().is_none());
+        let cache = index.source_cache.borrow();
+        let checked = cache.values().next().unwrap();
+        assert!(!checked.content_checked, "a legacy timestamp stamp cannot match a content stamp");
+        assert!(checked.current_stamp.is_none());
     }
 
     #[test]

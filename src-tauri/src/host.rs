@@ -584,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn binding_reports_legacy_npk_identity_without_claiming_content_changed() {
+    fn binding_legacy_npk_uses_saved_size_without_migration() {
         let temporary = tempfile::tempdir().unwrap();
         let base = temporary.path().join("data");
         let source = temporary.path().join("source");
@@ -594,12 +594,14 @@ mod tests {
         engine.compact_catalogue(&source, &AtomicBool::new(false), |_| {}).unwrap();
         drop(engine);
         let db = Connection::open(base.join("compact.sqlite3")).unwrap();
-        db.execute("UPDATE sources SET stamp='51:1234567890'", []).unwrap();
+        let legacy_stamp=format!("{}:1234567890",std::fs::metadata(source.join("sprite.NPK")).unwrap().len());
+        db.execute("UPDATE sources SET stamp=?", [&legacy_stamp]).unwrap();
         drop(db);
         let host = Host::open(&base).unwrap();
         let snapshot = serde_json::to_value(host.bind_source(&source).unwrap()).unwrap();
         assert_eq!(snapshot["mismatchedNpks"], serde_json::json!([]));
-        assert_eq!(snapshot["unverifiedNpks"], serde_json::json!(["sprite.NPK"]));
+        assert_eq!(snapshot["unverifiedNpks"], serde_json::json!([]));
+        assert_eq!(Connection::open(base.join("compact.sqlite3")).unwrap().query_row("SELECT stamp FROM sources",[],|row|row.get::<_,String>(0)).unwrap(),legacy_stamp);
     }
 
     #[test]

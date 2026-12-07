@@ -3,6 +3,15 @@ use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path};
 
+/// Read the saved byte length without depending on the stamp's timestamp or digest.
+pub fn stamp_size(stamp: &str) -> Option<u64> {
+    let size = stamp.split(':').next()?;
+    if size.is_empty() || !size.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    size.parse().ok()
+}
+
 pub fn content_stamp_size(stamp: &str) -> Option<u64> {
     let (size, digest) = stamp.split_once(":sha256:")?;
     if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
