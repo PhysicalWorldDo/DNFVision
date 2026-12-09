@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { DragEvent, FormEvent } from 'react';
 import {
-  ArrowLeft, ArrowRight, Check, ChevronRight, Copy, Cpu, FileImage,
+  ArrowRight, ChevronRight, Cpu, FileImage,
   FolderOpen, FolderPlus, Layers3, Library,
   LoaderCircle, Menu, Plus, RefreshCw, Search, SlidersHorizontal,
   Square, Upload, X, Workflow,
@@ -14,13 +14,13 @@ import { imageFromClipboard } from './components/clipboard-image';
 import WindowTitlebar from './components/WindowTitlebar';
 import TrainingPage, { trainingPhase } from './components/TrainingPage';
 import ModelDownloads from './components/ModelDownloads';
+import AssetDetails from './components/AssetDetails';
 import './styles.css';
 
 type Page = 'search' | 'library' | 'models' | 'training';
 const number = new Intl.NumberFormat('zh-CN');
 const fileName = (path: string) => path.replace(/\\/g, '/').split('/').pop() || path;
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
-const sourceText = (asset: Asset) => [asset.path, asset.innerPath, asset.frameIndex == null ? null : `帧 ${asset.frameIndex}`].filter(Boolean).join('\n');
 
 function Wordmark() {
   return <div className="wordmark"><svg viewBox="0 0 28 28" aria-hidden="true"><path d="M3 5h5l6 16L20 5h5L16 25h-4z" fill="currentColor"/><path d="M10 3h8v5h-8z" fill="currentColor"/></svg><span>DNF<span className="wordmark-light">Vision</span></span></div>;
@@ -84,12 +84,11 @@ function App() {
   const [response, setResponse] = useState<SearchResponse | null>(null);
   const [selected, setSelected] = useState<Asset | null>(null);
   const [selectedHit, setSelectedHit] = useState<SearchHit | null>(null);
-  const [copied, setCopied] = useState('');
+  const [selectionRevision, setSelectionRevision] = useState(0);
   const uploadInput = useRef<HTMLInputElement>(null);
   const latestSearch = useRef(new LatestSearch());
   const previewUrl = useRef('');
   const polling = useRef(false);
-  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const modelReady = snapshot?.model.ready ?? false;
   const indexAvailable = snapshot?.indexAvailable ?? false;
   const importing = Boolean(job?.running || importStarting || trainingStarting || removingSource);
@@ -124,7 +123,6 @@ function App() {
   useEffect(() => { void refresh(); }, [refresh]);
   useEffect(() => () => {
     if (previewUrl.current) URL.revokeObjectURL(previewUrl.current);
-    if (copyTimer.current) clearTimeout(copyTimer.current);
     latestSearch.current.invalidate();
   }, []);
 
@@ -155,17 +153,6 @@ function App() {
   const navigate = (next: Page) => {
     setPage(next);
     setNavigationOpen(false);
-  };
-
-  const copy = async (value: string, key: string) => {
-    try {
-      await api.copy(value);
-      setCopied(key);
-      if (copyTimer.current) clearTimeout(copyTimer.current);
-      copyTimer.current = setTimeout(() => setCopied(''), 1800);
-    } catch (error) {
-      setSearchError(`复制失败：${message(error)}`);
-    }
   };
 
   const upload = useCallback(async (file: File) => {
@@ -321,6 +308,7 @@ function App() {
         setResponse(result);
         setSelected(result.hits[0]?.asset || null);
         setSelectedHit(result.hits[0] || null);
+        setSelectionRevision(value => value + 1);
       },
       error: error => setSearchError(message(error)),
       settled: () => setSearching(false),
@@ -338,6 +326,7 @@ function App() {
   const select = (asset: Asset, hit: SearchHit | null = null) => {
     setSelected(asset);
     setSelectedHit(hit);
+    setSelectionRevision(value => value + 1);
   };
 
   const resultAssets = page === 'library' ? assets : response ? response.hits.map(hit => hit.asset) : assets.slice(0, 24);
@@ -371,7 +360,7 @@ function App() {
       {job?.running && <div className="sidebar-progress">{job.kind === 'training' ? <button className="training-sidebar" onClick={() => navigate('training')}><LoaderCircle size={13} className="spin"/><span>{trainingPhase(job.phase)}<small>{number.format(job.progress.processed)} / {number.format(job.progress.total)}</small></span></button> : importProgress(true)}</div>}
       <div className="sidebar-bottom">
         <button className={`engine-summary ${modelReady ? 'is-ready' : ''}`} onClick={() => navigate('models')}><span className={`status-dot ${modelReady ? 'ready' : ''}`}/><span><strong>{modelReady ? '图像引擎已就绪' : '图像引擎未加载'}</strong><small>{snapshot?.model.name || 'SigLIP 2 · 本地推理'}</small></span><ChevronRight size={14}/></button>
-        <div className="local-note"><span>v1.0.2</span></div>
+        <div className="local-note"><span>v1.0.3</span></div>
       </div>
     </aside>
 
@@ -427,13 +416,7 @@ function App() {
       <footer className="workspace-footer"><span>{snapshot ? `${number.format(snapshot.assetCount)} ${snapshot.assetUnit || '帧'} 素材` : '等待连接'}<span className="footer-separator">·</span>{api.environment === 'desktop' ? '桌面工作空间' : '浏览器验证工作空间'}</span><span>源文件只读</span></footer>
     </main>
 
-    {(page === 'search' || page === 'library') && <aside className={`detail-panel ${selected ? 'has-asset' : ''}`} aria-label="素材详情">{selected && <button className="detail-back text-button" onClick={() => { setSelected(null); setSelectedHit(null); }}><ArrowLeft size={15}/>返回检索结果</button>}<div className="detail-heading"><h2>素材详情</h2></div>
-      {selected ? <><div className="detail-preview checkerboard">{selected.thumbnail ? <img src={selected.thumbnail} alt={fileName(selected.innerPath || selected.path)}/> : <FileImage size={36}/>}</div><div className="detail-body"><div className="detail-name"><h3>{fileName(selected.innerPath || selected.path)}</h3><span>{selected.innerPath ? 'NPK 资源帧' : '本地图片'}</span></div><div className="dimension-line"><span className="num">{selected.width} × {selected.height} px</span><span>{selected.frameIndex == null ? '静态图片' : `第 ${selected.frameIndex} 帧`}</span></div>
-        {selectedHit && <div className="match-details"><div><span>综合相似度</span><strong className="num">{selectedHit.score.toFixed(3)}</strong></div>{selectedHit.semanticScore != null && <div><span>语义特征</span><span className="num">{selectedHit.semanticScore.toFixed(3)}</span></div>}{selectedHit.visualScore != null && <div><span>视觉特征</span><span className="num">{selectedHit.visualScore.toFixed(3)}</span></div>}{selectedHit.colorScore != null && <div><span>颜色特征</span><span className="num">{selectedHit.colorScore.toFixed(3)}</span></div>}<p>分数表示候选相似度，不代表识别置信度。</p></div>}
-        <div className="resource-location"><h4>资源定位</h4><div className="location-item"><span>{selected.innerPath ? 'NPK 文件' : '源文件'}</span><p title={selected.path}>{selected.path}</p><button className="icon-button small" title="复制文件路径" aria-label="复制文件路径" onClick={() => void copy(selected.path, 'path')}>{copied === 'path' ? <Check size={14}/> : <Copy size={14}/>}</button></div>{selected.innerPath && <div className="location-item"><span>IMG 路径</span><p title={selected.innerPath}>{selected.innerPath}</p><button className="icon-button small" title="复制 IMG 路径" aria-label="复制 IMG 路径" onClick={() => void copy(selected.innerPath!, 'inner')}>{copied === 'inner' ? <Check size={14}/> : <Copy size={14}/>}</button></div>}<div className="location-item frame"><span>帧号</span><p className="num">{selected.frameIndex ?? '—'}</p></div></div>
-        {selected.tags.length > 0 && <div className="asset-tags">{selected.tags.map(tag => <span key={tag}>{tag}</span>)}</div>}
-        <button className="secondary-button copy-source" onClick={() => void copy(sourceText(selected), 'source')}>{copied === 'source' ? <Check size={15}/> : <Copy size={15}/>}<span>{copied === 'source' ? '来源已复制' : '复制完整来源'}</span></button></div></> : <div className="detail-empty"><div className="detail-empty-preview"><FileImage size={30} strokeWidth={1}/></div><h3>选择一帧素材</h3><p>查看预览、相似度与完整资源位置。</p><div className="location-template"><div><span>NPK 文件</span><span>—</span></div><div><span>IMG 路径</span><span>—</span></div><div><span>帧号</span><span>—</span></div></div><div className="source-chain"><span>NPK</span><ChevronRight size={12}/><span>IMG</span><ChevronRight size={12}/><span>帧</span></div></div>}
-    </aside>}
+    {(page === 'search' || page === 'library') && <AssetDetails key={`${selected?.id ?? 'empty'}:${selectionRevision}`} asset={selected} hit={selectedHit} onBack={() => { setSelected(null); setSelectedHit(null); }}/>}
   </div></>;
 }
 

@@ -1,4 +1,5 @@
 pub mod host;
+pub mod img_browser;
 pub mod job_boundary;
 pub mod runtime_config;
 

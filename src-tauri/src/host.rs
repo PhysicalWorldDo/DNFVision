@@ -10,6 +10,7 @@ use std::{
 use vision_core::{AppSnapshot, Asset, Engine, ImportProgress, ImportReport, ModelStatus, SearchRequest, SearchResponse};
 use vision_core::compact::{CompactProgress, CompactStats};
 use vision_core::exclusions::{normalize_custom_exclusions, preview_npk_exclusions_with_rules, DefaultExclusionRules, NpkExclusionPreview};
+use crate::img_browser::{ImgBrowser, ImgFrame, ImgInfo};
 
 pub fn normalize_upload(data: &[u8], output: &Path) -> Result<()> {
     std::fs::write(output, prepare_upload(data)?)?;
@@ -91,6 +92,7 @@ pub struct TrainingExclusionPreview {
 }
 
 pub struct Host {
+    img_browser: ImgBrowser,
     engine: Mutex<Engine>,
     snapshot: Mutex<AppSnapshot>,
     assets: Mutex<Vec<Asset>>,
@@ -175,6 +177,7 @@ impl Host {
         let snapshot = engine.status();
         let assets = engine.list_assets(200)?;
         Ok(Arc::new(Self {
+            img_browser: ImgBrowser::default(),
             engine: Mutex::new(engine), snapshot: Mutex::new(snapshot), assets: Mutex::new(assets),
             job: Mutex::new(JobStatus::default()), operation: Mutex::new(()),
             cancel: AtomicBool::new(false), data_dir: base,
@@ -187,6 +190,10 @@ impl Host {
         self.assets.lock().unwrap().iter().take(limit.clamp(1, 200)).cloned().collect()
     }
     pub fn cancel(&self) { self.cancel.store(true, Ordering::Release); }
+    pub fn img_info(&self, path: &Path, inner_path: &str) -> Result<ImgInfo> { self.img_browser.info(path, inner_path) }
+    pub fn img_frame(&self, path: &Path, inner_path: &str, frame_index: u32, thumbnail: bool) -> Result<ImgFrame> {
+        self.img_browser.frame(path, inner_path, frame_index, thumbnail)
+    }
 
     fn exclusion_library_for_source(&self, source: &Path) -> Result<Option<PathBuf>> {
         let current = PathBuf::from(self.status().data_dir);

@@ -3,6 +3,12 @@ export interface Asset {
   id: string; path: string; source: string; innerPath: string | null;
   frameIndex: number | null; width: number; height: number; thumbnail: string; tags: string[];
 }
+export interface ImgFrameInfo {
+  index: number; width: number; height: number; canvasWidth: number; canvasHeight: number;
+  offsetX: number; offsetY: number; linkTo: number | null; error: string | null;
+}
+export interface ImgInfo { path: string; innerPath: string; frameCount: number; frames: ImgFrameInfo[] }
+export interface ImgFrame { frameIndex: number; image: string; width: number; height: number; empty: boolean }
 export interface SearchRequest {
   kind: 'image'; imagePath: string; limit: number; colorWeight: number;
 }
@@ -87,6 +93,8 @@ export const api = {
   cancelImport: () => call<void>('cancel_import', 'cancel', {}),
   search: (request: SearchRequest) => call<SearchResponse>('search', 'search', { request }),
   assets: (limit = 100) => call<Asset[]>('list_assets', 'assets', { limit }),
+  imgInfo: (asset: Pick<Asset, 'path' | 'innerPath'>) => call<ImgInfo>('img_info', 'img/info', { path: asset.path, innerPath: asset.innerPath }),
+  imgFrame: (asset: Pick<Asset, 'path' | 'innerPath'>, frameIndex: number, thumbnail = false) => call<ImgFrame>('img_frame', 'img/frame', { path: asset.path, innerPath: asset.innerPath, frameIndex, thumbnail }),
   configureModel: (path: string) => call<ModelStatus>('configure_model', 'model', { path }),
   chooseFolder: () => choose(true),
   chooseImage: () => choose(false),

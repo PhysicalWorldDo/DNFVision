@@ -29,6 +29,7 @@ tauri-build = { version = "2", features = [], optional = true }
 
 [dependencies]
 vision-core = { path = "../crates/vision-core" }
+dnf-resource = { path = "../crates/dnf-resource" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

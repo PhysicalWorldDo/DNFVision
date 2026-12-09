@@ -3,6 +3,7 @@ use std::{path::PathBuf, sync::Arc};
 use tauri::State;
 use vision_core::{AppSnapshot, Asset, ModelStatus, SearchRequest, SearchResponse};
 use vision_core::exclusions::DefaultExclusionRules;
+use crate::img_browser::{ImgFrame, ImgInfo};
 
 type DesktopResult<T> = Result<T, String>;
 fn error(error: impl std::fmt::Display) -> String { error.to_string() }
@@ -55,6 +56,18 @@ async fn upload_image(host: State<'_, Arc<Host>>, data: String) -> DesktopResult
     tauri::async_runtime::spawn_blocking(move || host.upload(&data)).await.map_err(error)?.map_err(error)
 }
 
+#[tauri::command]
+async fn img_info(host: State<'_, Arc<Host>>, path: String, inner_path: String) -> DesktopResult<ImgInfo> {
+    let host = Arc::clone(host.inner());
+    tauri::async_runtime::spawn_blocking(move || host.img_info(&PathBuf::from(path), &inner_path)).await.map_err(error)?.map_err(error)
+}
+
+#[tauri::command]
+async fn img_frame(host: State<'_, Arc<Host>>, path: String, inner_path: String, frame_index: u32, thumbnail: Option<bool>) -> DesktopResult<ImgFrame> {
+    let host = Arc::clone(host.inner());
+    tauri::async_runtime::spawn_blocking(move || host.img_frame(&PathBuf::from(path), &inner_path, frame_index, thumbnail.unwrap_or(false))).await.map_err(error)?.map_err(error)
+}
+
 pub fn run() {
     let host = default_host().expect("无法初始化 DNFVision 数据目录");
     if std::env::args().any(|argument| argument == "--smoke-test") {
@@ -65,6 +78,6 @@ pub fn run() {
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init()).manage(host)
-        .invoke_handler(tauri::generate_handler![get_status, get_job, list_assets, import_folder, bind_source, remove_source, start_training, preview_training_exclusions, cancel_import, open_download, search, configure_model, upload_image])
+        .invoke_handler(tauri::generate_handler![get_status, get_job, list_assets, import_folder, bind_source, remove_source, start_training, preview_training_exclusions, cancel_import, open_download, search, configure_model, upload_image, img_info, img_frame])
         .run(tauri::generate_context!()).expect("DNFVision WebView2 启动失败");
 }

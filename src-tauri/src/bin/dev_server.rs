@@ -4,6 +4,7 @@ use serde::Deserialize;
 use std::{path::PathBuf, sync::Arc};
 use vision_core::{AppSnapshot, Asset, ModelStatus, SearchRequest, SearchResponse};
 use vision_core::exclusions::DefaultExclusionRules;
+use dnf_vision_app::img_browser::{ImgFrame, ImgInfo};
 
 struct ApiError(anyhow::Error);
 impl IntoResponse for ApiError {
@@ -19,6 +20,8 @@ type ApiResult<T> = Result<Json<T>, ApiError>;
 #[derive(Deserialize)] struct SearchBody { request: SearchRequest }
 #[derive(Deserialize)] struct AssetsBody { limit: usize }
 #[derive(Deserialize)] struct UploadBody { data: String }
+#[derive(Deserialize)] #[serde(rename_all = "camelCase")] struct ImgBody { path: String, inner_path: String }
+#[derive(Deserialize)] #[serde(rename_all = "camelCase")] struct ImgFrameBody { path: String, inner_path: String, frame_index: u32, #[serde(default)] thumbnail: bool }
 
 async fn status(State(host): State<Arc<Host>>) -> Json<AppSnapshot> { Json(host.status()) }
 async fn job(State(host): State<Arc<Host>>) -> Json<JobStatus> { Json(host.job()) }
@@ -54,6 +57,15 @@ async fn upload(State(host): State<Arc<Host>>, Json(body): Json<UploadBody>) -> 
     Ok(Json(path))
 }
 
+async fn img_info(State(host): State<Arc<Host>>, Json(body): Json<ImgBody>) -> ApiResult<ImgInfo> {
+    let info = tokio::task::spawn_blocking(move || host.img_info(&PathBuf::from(body.path), &body.inner_path)).await.map_err(anyhow::Error::from)??;
+    Ok(Json(info))
+}
+async fn img_frame(State(host): State<Arc<Host>>, Json(body): Json<ImgFrameBody>) -> ApiResult<ImgFrame> {
+    let frame = tokio::task::spawn_blocking(move || host.img_frame(&PathBuf::from(body.path), &body.inner_path, body.frame_index, body.thumbnail)).await.map_err(anyhow::Error::from)??;
+    Ok(Json(frame))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let host = default_host()?;
@@ -69,6 +81,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/training/exclusions", post(training_exclusions))
         .route("/api/cancel", post(cancel)).route("/api/search", post(search))
         .route("/api/model", post(model)).route("/api/upload", post(upload))
+        .route("/api/img/info", post(img_info)).route("/api/img/frame", post(img_frame))
         .layer(DefaultBodyLimit::max(40 * 1024 * 1024)).with_state(host);
     let port: u16 = std::env::var("DNF_VISION_DEV_PORT").unwrap_or_else(|_| "1421".into()).parse()?;
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;

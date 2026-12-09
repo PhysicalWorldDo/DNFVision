@@ -80,4 +80,18 @@ Images in `thumbnail` are PNG data URLs. The `id` remains stable across re-impor
 
 `api.environment: 'desktop' | 'browser'`
 
+## IMG frame browser
+
+`api.imgInfo(asset): Promise<ImgInfo>` uses Tauri `img_info` or `POST /api/img/info` with `{ path, innerPath }`. It opens the original IMG read-only and returns its complete frame table, including frames absent from the search index.
+
+`ImgInfo { path: string, innerPath: string, frameCount: number, frames: ImgFrameInfo[] }`
+
+`ImgFrameInfo { index: number, width: number, height: number, canvasWidth: number, canvasHeight: number, offsetX: number, offsetY: number, linkTo: number | null, error: string | null }`
+
+`api.imgFrame(asset, frameIndex, thumbnail = false): Promise<ImgFrame>` uses Tauri `img_frame` or `POST /api/img/frame` with `{ path, innerPath, frameIndex, thumbnail }`. Full previews preserve original pixels; thumbnail previews have a maximum side of 96 pixels. Frames are numbered from zero. Link frames retain the requested frame number, and transparent frames remain navigable.
+
+`ImgFrame { frameIndex: number, image: string, width: number, height: number, empty: boolean }`
+
+`image` is a PNG data URL. Decode failures return the normal bridge error and do not prevent navigating to another frame. The UI keeps the currently viewed frame separate from the original search hit; copying the complete source uses the current frame, while similarity scores remain attached to the original hit.
+
 Types are exported from src/api.ts. The current version accepts image queries only; text queries are no longer supported. Frontend must show genuine empty/model-not-installed/error/import-progress states. It must offer image path/upload/paste, real results, selectable detail showing NPK/IMG/frame, copy source, library path with import/cancel, model directory configure and model state. Do not show invented library counts or pre-filled fake results.
